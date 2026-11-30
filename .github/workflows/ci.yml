@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    # edited: the title and description are public text, and the check reads them.
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Keeps internal content out of this public repository: docs/PUBLIC-SURFACE.md.
+  public-surface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Every commit of the pull request is read, not only the result.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - name: Check the public surface
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            node scripts/check-public-surface.mjs --range "${BASE}..HEAD"
+          else
+            node scripts/check-public-surface.mjs
+          fi
+
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned to full commit SHAs. A tag is a mutable pointer —
+      # anyone who can push to the action's repo can move `v7` to different code
+      # and every workflow referencing it picks that up silently. A SHA cannot be
+      # repointed. This repo is consumed by others running on self-hosted
+      # runners with write tokens, so it is a supply-chain concentration point and pins the things it depends on from commit one.
+      # The trailing comment carries the human-readable version; the
+      # github-actions entry in dependabot.yml keeps SHA and comment together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      # The engine is a 3000-line bash script that decides whether code merges,
+      # and none of the three consumer repos runs shellcheck on it today.
+      #
+      # Gated at WARNING rather than error: the inherited file had exactly two
+      # warning-level findings and both were real — a dead name in a `local`
+      # list, and a `local x="$(cmd)"` whose `local` return status masks the
+      # substitution's. Both were fixed, so the gate starts at the level it can
+      # actually hold. A gate nobody can pass is a gate somebody disables.
+      - name: Shellcheck (engine)
+        run: shellcheck -S warning engine/*.sh
+
+      - name: Test
+        run: pnpm test

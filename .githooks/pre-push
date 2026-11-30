@@ -1,0 +1,10 @@
+#!/bin/sh
+# A pushed branch of this repository is public at once, so the check runs before the push.
+# Skipping it: docs/PUBLIC-SURFACE.md.
+set -e
+root=$(git rev-parse --show-toplevel)
+range="origin/main..HEAD"
+if git rev-parse -q --verify origin/main >/dev/null; then
+  exec node "$root/scripts/check-public-surface.mjs" --range "$range"
+fi
+exec node "$root/scripts/check-public-surface.mjs"

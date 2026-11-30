@@ -1,0 +1,85 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { checkRange, checkTree, hashName, matchesPath, scanText } from '../../scripts/check-public-surface.mjs';
+
+// Findings are assembled at run time, so this file does not itself trip the check.
+const at = (user, host) => [user, host].join('@');
+const join = (...p) => p.join('');
+const config = { paths: ['a.txt', 'docs/*.md'], publicRepositories: ['ci-tooling'], privateNameHashes: [hashName('secretproj'), hashName('two-part')] };
+const scan = (text) => scanText(text, { where: 'f', ...config });
+
+const dirs = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+function repo() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'public-surface-'));
+  dirs.push(dir);
+  const git = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', `user.email=${at('t', 'example.com')}`, '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' });
+  git('init', '-q');
+  const write = (f, s) => { mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); writeFileSync(path.join(dir, f), s); };
+  return { dir, git, write };
+}
+
+describe('paths', () => {
+  it('matches within one segment only', () => {
+    expect(matchesPath('docs/*.md', 'docs/a.md')).toBe(true);
+    expect(matchesPath('docs/*.md', 'docs/x/a.md')).toBe(false);
+    expect(matchesPath('a.txt', 'axtxt')).toBe(false);
+  });
+  it('rejects a tracked file nobody listed, and a symlink', () => {
+    const { dir, git, write } = repo();
+    write('a.txt', 'hi\n'); write('hooks/new.mjs', 'x\n');
+    git('add', '-A');
+    expect(checkTree(config, dir)).toEqual(['hooks/new.mjs: not in public-surface.json']);
+    git('rm', '-rqf', 'hooks', 'a.txt');
+    symlinkSync('/etc/hostname', path.join(dir, 'a.txt')); git('add', '-A');
+    expect(checkTree(config, dir)).toEqual(['a.txt: not a regular file']);
+  });
+});
+
+describe('content', () => {
+  it.each([
+    ['email', at('someone', 'mail.test')],
+    ['unix home', join('/ho', 'me/someone/x')],
+    ['windows home', join('C:\\Us', 'ers\\someone')],
+    ['private address', join('192.', '168.1.4')],
+    ['tailnet host', join('box.tail1.ts', '.net')],
+    ['tracker ID', join('abc', '-x1y2z')],
+    ['unlisted repository', join('Serious', 'Geese/other-repo')],
+    ['private name', 'the SecretProj deploy'],
+    ['private name inside a word', 'fix/secretproj-12'],
+    ['hyphenated private name', 'x-two-part-y'],
+  ])('finds %s', (_, text) => { expect(scan(text)).toHaveLength(1); });
+
+  it.each([
+    'plain prose, utf-8, ubuntu-22, node-22', at('bot', 'users.noreply.github.com'), 'git@github.com:o/r', 'SeriousGeese/ci-tooling/actions/x@abc',
+    'SeriousGeese/ci-tooling.git', at('t', 'example.com'), '8.8.8.8', 'projection, secret project',
+  ])('allows %s', (text) => { expect(scan(text)).toEqual([]); });
+
+  it('never prints what it matched', () => {
+    expect(scan(at('someone', 'mail.test')).join()).not.toContain('someone');
+  });
+  it('accepts an acknowledgement with a reason, on that line only', () => {
+    const bad = join('192.', '168.1.4');
+    expect(scan(`${bad} # public-ok: documentation example address`)).toEqual([]);
+    expect(scan(`${bad} # public-ok:`)).toHaveLength(1);
+    expect(scan(`# public-ok: documentation example address\n${bad}`)).toHaveLength(1);
+  });
+});
+
+describe('a commit range', () => {
+  it('finds text that a later commit removed, and text in messages', () => {
+    const { dir, git, write } = repo();
+    write('a.txt', 'one\n'); git('add', '-A'); git('commit', '-qm', 'first');
+    const base = git('rev-parse', 'HEAD').trim();
+    write('a.txt', `one\n${join('192.', '168.1.4')}\n`); write('extra.txt', 'x\n'); git('add', '-A'); git('commit', '-qm', 'for secretproj');
+    write('a.txt', 'one\n'); git('rm', '-qf', 'extra.txt'); git('add', '-A'); git('commit', '-qm', 'clean');
+    expect(checkTree(config, dir)).toEqual([]);
+    const found = checkRange(config, `${base}..HEAD`, dir);
+    expect(found).toHaveLength(3);
+    expect(found.join('\n')).toMatch(/message.*a private name[\s\S]*private network address[\s\S]*extra\.txt: not in/);
+  });
+});

@@ -1,0 +1,29 @@
+{
+  "name": "@seriousgeese/ci-tooling",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Shared PR auto-review engine and CI composite actions for SeriousGeese repos",
+  "type": "module",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=9"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:win": "vitest run --config vitest.win.config.mts",
+    "dev": "vitest",
+    "check:public": "node scripts/check-public-surface.mjs --range origin/main..HEAD",
+    "prepare": "git config core.hooksPath .githooks || true",
+    "lint": "eslint tests scripts",
+    "shellcheck": "shellcheck -S warning engine/*.sh"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@typescript-eslint/parser": "^8.72.1",
+    "eslint": "^10.14.0",
+    "globals": "^17.14.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0"
+  }
+}

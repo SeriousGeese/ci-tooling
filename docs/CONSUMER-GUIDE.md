@@ -1,0 +1,316 @@
+# Consuming the shared PR auto-review engine
+
+This repo holds one PR auto-review engine, shared by `repo-a`, `PromptCI` and
+`repo-b`. Before it existed each repo carried its own fork — 3226, 1559
+and 2160 lines, with only 19 functions common to all three and only 7 of those
+identical. Fixes did not propagate: repo-a landed ~74 changes to its copy in 90 days
+while PromptCI's sat frozen for three weeks, failing every run.
+
+## Why this repo is public
+
+GitHub does **not** allow a public repository to consume workflows or composite
+actions from a private one. `PromptCI` is public, so a shared repo that serves all
+three has to be public too.
+
+This costs no new exposure: `PromptCI/scripts/pr-review.sh` has always been
+world-readable. Secrets live in GitHub Secrets and never in this repo, and the
+product-specific material — each repo's `review-prompt.md` — stays in that repo.
+
+## What stays in your repo
+
+| Path | Why |
+|---|---|
+| `scripts/review-prompt.md` | Product knowledge. Each repo's names its own terms; PromptCI's names detector determinism. Reaches the engine via `SYSTEM_PROMPT_FILE`. |
+| `.cicd/quality-gates.sh` | Your build. Read from the **PR head**, not from a pinned CICD ref — see below. |
+| `.cicd/config.env` | Feature flags and required-check identity. |
+| `.github/workflows/pr-auto-review.yml` | ~60 lines: triggers, `concurrency`, `permissions`, `runs-on`, the fork guard, and one `uses:`. |
+
+### Why the hook comes from the PR head
+
+Everything else the engine runs comes from a pinned CICD ref, precisely so a PR
+cannot edit the reviewer that decides whether it merges. `.cicd/quality-gates.sh`
+is the deliberate exception: it *is* product code, and a PR that changes how the
+project builds has to be reviewable as part of that PR.
+
+## The quality-gates hook
+
+```bash
+.cicd/quality-gates.sh install   # 0 = installed | 1 = real failure | 2 = network/infra
+.cicd/quality-gates.sh run       # 0 = pass | 1 = a gate failed | 2 = infra
+```
+
+On `1`, print the failure context to **stdout** — the engine feeds it back to the
+model verbatim as the next iteration's input, so it must be the compiler's or test
+runner's own words rather than a summary.
+
+**Exit 2 is not a nicety.** It is how a registry outage is stopped from looking
+like a code defect. The engine blocks on infra rather than merging a PR whose
+review never ran — collapsing that into `fail` once merged 3 of 40 PRs over an
+unrun review.
+
+This hook is why the engine contains no package manager. repo-a's wraps `npm ci` and
+jest shards; the two pnpm repos' wrap `pnpm install --frozen-lockfile` and
+vitest. A contract test fails the build if `npm`/`pnpm`/`node_modules` reappears
+in `engine/`.
+
+## `.cicd/config.env`
+
+Only `CICD_*` names are honoured, and the file is **parsed as data, never
+`source`d** — `source` would hand whoever can write it arbitrary code execution
+inside the reviewer.
+
+It is read from the **BASE commit**, not the PR head. That is the opposite of
+`quality-gates.sh` next to it, and deliberately so: this file names the required
+checks and the feature flags, i.e. it configures the gate that decides whether
+*this* PR merges. From the head, a PR author could point
+`CICD_REQUIRED_CHECKS_FALLBACK` at a context that does not exist — and
+`required_contexts()` **fails open**, so from there every skipped check counts as
+a pass and the gate stops gating.
+
+The consequence is the correct one: the PR that first *adds* `config.env` runs
+under defaults, and the file takes effect once merged.
+
+```sh
+# The context(s) your ruleset or branch protection actually requires.
+CICD_REQUIRED_CHECKS_FALLBACK=gate
+CICD_STRICT_SKIPPED=false
+```
+
+What each repo sets today, and why it differs:
+
+| repo | `CICD_REQUIRED_CHECKS_FALLBACK` | note |
+|---|---|---|
+| PromptCI | `ci` | one monolithic job |
+| repo-b | `gate` | aggregate job over `changes`/`ci`/`e2e`/`audit` |
+| repo-a | `e2e (Playwright),gate` | **both**, and neither replaces the other |
+
+In repo-a this value is not a safety net — it is the answer on **every** run.
+`required_contexts()` reads the *rulesets* endpoint, and repo-a uses classic branch
+protection with its only ruleset disabled, so the lookup always returns empty and
+always falls back.
+
+`CICD_DRY_RUN` is deliberately **not** settable here. The action declares it with
+a default, so a caller-passed value always wins — which is what keeps a shadow
+run impossible to talk out of dry-run from the branch it is reviewing.
+
+The per-request LLM budget is not settable here either, for the plainer reason
+that its name, `PR_REVIEW_LLM_MAX_TIME`, is not a `CICD_*` name. Pass it as the
+action's `llm-max-time` input instead (seconds, applied as `curl --max-time` to
+every tier). Empty keeps the engine default of 180s, so forwarding a repository
+variable that is not defined is safe.
+
+## The LLM tier chain
+
+```
+openrouter  →  cross-provider (advisory, opt-in)  →  openrouter-free
+```
+
+`openrouter-free` is always **last**: it shares a provider with the paid tier, so
+it is the tier least likely to survive whatever took that one out. A test pins the
+order.
+
+Only `openrouter` may auto-apply a fix. Every other tier — including one added
+later and forgotten — is advisory: its review comments, and a clean one still
+merges, but a proposed fix is reported as a suggestion and never applied.
+
+### When the paid tier does not answer
+
+When the chain falls past `openrouter`, the engine logs one line,
+`PAID TIER DID NOT ANSWER: paid tier refused (402 no credits); provider openrouter,
+model <model>, status HTTP 402, error code 402`, and sets `LLM_PAID_FAILURE` to the
+same text (also `paid_tier_failure` in the comment metadata). The kinds read apart:
+refused (402 no credits, 401/403 key rejected, 404 model not found), rate-limited
+(429), provider error (5xx), timed out (`timeout after N s`), unreachable, answered
+without a usable review, not tried (no API key). It never carries the key, the
+prompt or response text; the provider's error code is reduced to
+`[A-Za-z0-9_.:-]`. A library-mode consumer reads `LLM_PAID_FAILURE` after
+`review_llm` to word its own failure message.
+
+`engine/llm-canary.sh` makes one tiny call to the paid tier through the same
+`call_llm` and exits 0 (answered), 1 (did not: the same reason on stdout and in
+`$GITHUB_OUTPUT` as `reason=`) or 2 (no key or model). Schedule it daily and open
+an alert on exit 1, so an outage is known before a night of PRs.
+
+### The cross-provider tier
+
+Off unless the action's `cross-provider-tier` input is `'true'`. With it off, or
+with none of the inputs below wired, the chain is exactly the two OpenRouter tiers.
+
+Each review draws **one of two arms at random**. It is deliberately not an
+ordered fallback: the random draw is what gives a later comparison of the two
+providers a like-for-like sample. The arm that was not drawn is still tried if
+the drawn one fails, so the tier fails only when both do.
+
+| arm | inputs | needs | notes |
+|---|---|---|---|
+| `sasquatch` | `sasquatch-endpoint`, `sasquatch-model` | the endpoint; no credential | self-hosted; keep it on a **non-thinking** model |
+| `github-models` | `github-models-token`, `github-models-model` | the workflow's `GITHUB_TOKEN` plus `permissions: models: read` | free up to a usage limit; an org that has not enabled GitHub Models answers 403 |
+
+An arm missing its prerequisite is not in the draw at all. Empty endpoint/model
+inputs keep the engine defaults, while an empty `github-models-token` leaves that
+arm out — so it starts taking part the day you pass a token, with no engine
+change. A 403 or an unreachable host on the drawn arm degrades to the other.
+
+GitHub Models' free tier caps a request's input and output tokens far below a
+large review, so expect big diffs to fall through to the sasquatch arm. The arm
+asks for at most 4000 output tokens for the same reason.
+
+**Which arm served is recorded** in the comment's metadata block, because a
+sample that cannot be attributed is no sample:
+
+```yaml
+llm_tier: cross-provider:github-models   # the arm that SERVED
+llm_arm_drawn: sasquatch                 # the arm the draw PICKED
+```
+
+The two differ exactly when the drawn arm failed and the other stepped in.
+`llm_arm_drawn` is `none` for a review no cross-provider arm served.
+
+### `CICD_STRICT_SKIPPED` — read this before adopting
+
+`ci-status.jq` treats a `skipped` check as a **pass** unless its name is a
+*required* context. The retired repo-a implementation treated **any** skipped check
+as unresolved, and blocked.
+
+**The rule is NOT "strict when the repo has no aggregate `gate` job."** That
+shorthand was written here, in the action's input description, and in the test
+profiles, and following it would hang PromptCI's reviewer on every single PR:
+`auto-merge.yml` carries a job-level `if:` and therefore reports `skipped` on
+every human-authored PR, which strict mode waits out every time.
+
+The actual rule has two halves:
+
+- **Strict is safe only when no check in the repo ever legitimately skips.** Ask
+  whether any workflow that publishes a check carries a job-level `if:`.
+- **Non-strict is safe only when the REQUIRED context itself cannot skip.**
+
+All three repos land on `false`, by three different routes — which is the clearest
+evidence available that the aggregate-gate shorthand never described the rule:
+
+| repo | required context | why it cannot skip |
+|---|---|---|
+| PromptCI | `ci` | a job with no job-level `if:` |
+| repo-b | `gate` | aggregate job carrying `if: always()` |
+| repo-a | `e2e (Playwright)`, `gate` | `gate` is `if: always()`; the e2e context is **published** by `e2e-docs-shim.yml` on path-filtered PRs, so it is *missing*, not skipped — and `required_missing` already blocks on that |
+
+Getting it wrong in the other direction is silent: GitHub counts a skipped
+required check as **passing**.
+
+## Rolling out: shadow mode first
+
+`CICD_DRY_RUN=true` makes the engine review and comment exactly as normal while
+being incapable of pushing, merging, applying a fix, **or dispatching a
+workflow** — each guarded independently, each with its own test.
+
+Run it beside your incumbent reviewer and **diff the two comments**. Fix what
+"matches" means *before* any data arrives, or it gets decided afterwards:
+
+**Must agree** — the verdict and its stated reason; the findings, and which got
+proposed fixes; the CI classification; the metadata block (tier, model, iteration
+count).
+
+**Expected to differ, and not divergences** — `would_merge` where the incumbent
+says `merged` (dry-run stops before the merge and says so honestly); and LLM
+prose, since these are two non-deterministic calls to the same model. Differing
+*findings* are a real divergence; differing wording is not.
+
+### Four things that will bite, all found the hard way
+
+1. **Name the shadow job with the `🤖 Auto-Review` prefix.** Both engines exclude
+   the reviewer's own check run by exactly that prefix, and have no other way to
+   tell a reviewer's check from a CI one. Outside it, the shadow's *queued* check
+   reads to the incumbent as in-progress CI — so the incumbent waits for it while
+   it waits for a runner. Only one direction hangs, which is what makes it easy to
+   miss.
+2. **Gate the comment step on `steps.review.conclusion == 'success'`, and give it
+   no fallback path.** A step that *fails* sets none of the outputs the earlier
+   guards read, so an `always()` here runs even when the review did not — and the
+   default comment path is shared with the incumbent on the same runner. That
+   posted the incumbent's review under a shadow banner, and the two "agreed"
+   perfectly about a review the shadow never performed.
+3. **Accept `MERGED` PRs, and check out `refs/pull/<n>/head`.** When the incumbent
+   wins the runner it reviews, merges and exits before the shadow starts — and the
+   PRs lost that way are exactly the ones it *merged*, so skipping them draws the
+   whole comparison from the failure cases. Label those comments a degraded
+   sample: the engine base-syncs against the *current* base, which has moved past
+   a merged PR.
+4. **Check your `permissions:` keys.** An unrecognised one does not warn — it
+   *invalidates* the workflow file, and the run fails with zero jobs and no
+   annotation. `administration: read` is a GitHub App scope, not an Actions
+   permission, and it killed two runs that way.
+
+Give the shadow a **narrower** `permissions:` block than the incumbent —
+`contents: read`, no `actions: write`. Dry-run is a flag inside a 2000-line
+script; the permissions block is the guarantee that holds even if the flag is
+misread.
+
+Then flip the real workflow over, keep the old script on disk unreferenced for
+two clean weeks, and only then delete it and its tests. Rollback at any point is
+reverting one workflow file.
+
+## Pinning
+
+Pin both actions by **full commit SHA**, and move them together — a half-updated
+pair runs one action's code against another's engine:
+
+```yaml
+- uses: SeriousGeese/ci-tooling/actions/resolve-gh@<sha>  # main @ YYYY-MM-DD
+- uses: SeriousGeese/ci-tooling/actions/pr-review@<sha>   # main @ YYYY-MM-DD
+```
+
+**repo-a is the exception and pins `@main` deliberately.** It authors ~74 changes per
+90 days against a real 8-runner fleet, so it is the canary; making it wait for a
+ci-tooling release before it can ship a fix is the single likeliest way this whole
+effort gets abandoned. Its adoption test asserts the pin **is** `main` and **is
+not** a SHA, so nobody "fixes" it.
+
+That trade — velocity over pin safety — is real and is stated rather than hidden:
+repo-a takes this repo's `main` unreviewed by it. It is accepted **there and nowhere
+else**, precisely so one bad commit here cannot reach all three consumers at once.
+
+## Verifying an adoption
+
+```bash
+# in this repo, before you cut a ref:
+npm test && npm run lint && npm run shellcheck
+
+# in the consumer:
+bash .cicd/quality-gates.sh run   # must exit 0 green, 1 with the tool's own output
+gh pr view <n> --json comments    # the two comments should agree
+```
+
+If the hook fails on a tree you did not expect to fail, check your install first —
+it only runs `install` when `node_modules` is absent, so a stale local tree gets
+reviewed as-is. That is what the `install` verb is for.
+
+### On a Windows dev box, the gate is `test:win`
+
+`npm test` is **red on Windows and green on CI**, on `main`, before you change
+anything. Four `tests/engine/**` suites assert on Linux-host behaviour — a
+symlink that needs a privilege Windows does not grant by default, a POSIX
+absolute path, and two bash-engine self-checks whose inline `jq`/`gh` stubs
+print differently under MSYS. Nine cases fail for those reasons and nothing else.
+
+That standing red is worse than it sounds: it means a Windows contributor cannot
+tell a regression they caused from the baseline without first running the whole
+suite on `main` and diffing two failure lists by hand.
+
+So run this instead:
+
+```bash
+# on Windows, before you open a PR:
+npm run test:win && npm run lint
+```
+
+`test:win` runs everything `npm test` runs minus those four suites. It is
+a **contributor convenience, not the project gate**: CI is Linux and stays on
+`npm test`, which keeps running all 30 files. Nothing is skipped on the host
+that actually votes on a merge.
+
+The excluded list lives in `vitest.win.config.ts` with a host reason beside each
+entry. It may only shrink — when a suite is made host-agnostic, delete its line.
+`tests/contract/windows-gate.test.ts` fails if an entry names a file that no
+longer exists, so the list cannot quietly outlive the problem.
+
+`shellcheck` is not in the Windows gate because it is a separate binary that is
+often absent there; CI runs it on every PR regardless.

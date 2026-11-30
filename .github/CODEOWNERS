@@ -1,0 +1,10 @@
+# Owners of what decides the public surface. See docs/PUBLIC-SURFACE.md.
+/.claude/ @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/.githooks/ @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/.github/ @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/AGENTS.md @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/CLAUDE.md @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/docs/PUBLIC-SURFACE.md @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/public-surface.json @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/scripts/check-public-surface.mjs @strickdd @zmarkwell-games # public-ok: code owners have to be named
+/tests/public/ @strickdd @zmarkwell-games # public-ok: code owners have to be named
