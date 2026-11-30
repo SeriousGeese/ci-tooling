@@ -17,3 +17,4 @@ all readable by anyone.
 - Consumers pin commits by SHA. Do not rewrite `main`.
 
 Verify with `pnpm test`, `pnpm lint` and `pnpm shellcheck`.
+
