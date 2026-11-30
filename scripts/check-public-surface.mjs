@@ -26,7 +26,7 @@ export function matchesPath(pattern, file) {
 
 const SHAPES = [
   ['an email address', /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
-    (m) => /@(?:users\.)?noreply\.github\.com$|@noreply\.anthropic\.com$|@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)$|^git@github\.com$|^noreply@anthropic\.com$/i.test(m)],
+    (m) => /@(?:users\.)?noreply\.github\.com$|@noreply\.anthropic\.com$|@(?:[a-z0-9-]+\.)*example\.(?:com|org|net)$|^git@github\.com$|^noreply@anthropic\.com$|^support@github\.com$/i.test(m)],
   ['a personal home path', /(?:\/home\/|\/Users\/|[A-Za-z]:[\\/]+Users[\\/]+)[A-Za-z0-9._-]+/g,
     (m) => /[\\/](?:user|runner|linuxbrew|example|alice|bob|\.+)$/i.test(m)],
   ['a private network address', /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b/g, () => false],
