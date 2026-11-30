@@ -30,8 +30,9 @@ jobs:
           node-version: '22'
       - name: Check the public surface
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          # Dependabot's text quotes other projects' release notes. Its commits and files are checked.
+          PR_TITLE: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.body || '' }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then

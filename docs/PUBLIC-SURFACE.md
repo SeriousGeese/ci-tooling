@@ -15,7 +15,8 @@ pre-push hook (`pnpm install` enables it). It fails on:
 | Internal-looking text | email addresses, personal home paths, private addresses and hosts, tracker IDs, repositories not listed as public, private names |
 
 It reads tracked files, every commit of the pull request (message and added lines, even if a
-later commit removes them), and the pull request's title and description. It reports locations
+later commit removes them), and the pull request's title and description (except Dependabot's,
+which quote other projects). It reports locations
 and never prints the matched text, because the log is public.
 
 It is a tripwire for mistakes, not a secrecy boundary: it cannot recognize a confidential idea,

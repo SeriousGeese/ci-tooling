@@ -55,7 +55,7 @@ describe('content', () => {
   ])('finds %s', (_, text) => { expect(scan(text)).toHaveLength(1); });
 
   it.each([
-    'plain prose, utf-8, ubuntu-22, node-22', at('bot', 'users.noreply.github.com'), 'git@github.com:o/r', 'SeriousGeese/ci-tooling/actions/x@abc',
+    'plain prose, utf-8, ubuntu-22, node-22', at('bot', 'users.noreply.github.com'), at('support', 'github.com'), at('noreply', 'anthropic.com'), 'git@github.com:o/r', 'SeriousGeese/ci-tooling/actions/x@abc',
     'SeriousGeese/ci-tooling.git', at('t', 'example.com'), '8.8.8.8', 'projection, secret project',
   ])('allows %s', (text) => { expect(scan(text)).toEqual([]); });
 
