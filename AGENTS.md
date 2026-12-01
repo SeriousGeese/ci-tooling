@@ -14,6 +14,8 @@ all readable by anyone.
 - **Never bypass.** No `gh pr merge --admin`, no merging through the API past an unmet requirement,
   no `git push --no-verify`, no turning off the hook, no changing rulesets or visibility. If you
   are blocked, stop and ask a person.
+- A non-draft pull request merges by itself once checks pass. Nobody reviews it, so do not open one
+  you have not finished.
 - Consumers pin commits by SHA. Do not rewrite `main`.
 
 Verify with `pnpm test`, `pnpm lint` and `pnpm shellcheck`.

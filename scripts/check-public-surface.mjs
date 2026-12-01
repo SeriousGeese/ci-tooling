@@ -4,6 +4,7 @@
 //
 //   node scripts/check-public-surface.mjs                  tracked files
 //   node scripts/check-public-surface.mjs --range A..B     plus those commits' messages and added lines
+//   node scripts/check-public-surface.mjs --base REV       plus what that revision's configuration forbids changing
 //   PR_TITLE / PR_BODY in the environment                  plus the pull request's own text
 //   node scripts/check-public-surface.mjs --hash NAME      the privateNameHashes entry for NAME
 import { execFileSync } from 'node:child_process';
@@ -94,13 +95,38 @@ export function checkRange(config, range, root) {
   return found;
 }
 
-function main(argv) {
+/** What a change to the configuration may not do: forget a private name, or list a repository that is not public. */
+export async function checkConfigChange(before, after, isPublic) {
+  const found = [];
+  const names = new Set(after.privateNameHashes);
+  if (before.privateNameHashes.some((h) => !names.has(h))) found.push('public-surface.json: a private name was removed');
+  const listed = new Set(before.publicRepositories);
+  for (const repo of after.publicRepositories) {
+    if (!listed.has(repo) && !(await isPublic(repo))) found.push('public-surface.json: a newly listed repository is not public');
+  }
+  return found;
+}
+
+/** Asked without a token, so a private repository looks like a missing one. Any other answer is an error, not a pass. */
+async function isPublicRepository(repo) {
+  const res = await fetch(`https://api.github.com/repos/SeriousGeese/${encodeURIComponent(repo)}`, { headers: { 'User-Agent': 'check-public-surface' } });
+  if (res.status === 404) return false;
+  if (!res.ok) throw new Error(`could not ask whether a repository is public: HTTP ${res.status}`);
+  return (await res.json()).private === false;
+}
+
+async function main(argv) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   if (argv[0] === '--hash') { console.log(hashName(argv[1] ?? '')); return 0; }
   const config = JSON.parse(readFileSync(path.join(root, 'public-surface.json'), 'utf8'));
   const found = checkTree(config, root);
   const at = argv.indexOf('--range');
   if (at !== -1) found.push(...checkRange(config, argv[at + 1], root));
+  const base = argv.indexOf('--base');
+  if (base !== -1) {
+    const before = JSON.parse(git('-C', root, 'show', `${argv[base + 1]}:public-surface.json`));
+    found.push(...await checkConfigChange(before, config, isPublicRepository));
+  }
   for (const [name, where] of [['PR_TITLE', 'pull request title'], ['PR_BODY', 'pull request description']]) {
     if (process.env[name]) found.push(...scanText(process.env[name], { where, ...config }));
   }
@@ -111,4 +137,4 @@ function main(argv) {
   return 1;
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) process.exit(main(process.argv.slice(2)));
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) process.exit(await main(process.argv.slice(2)));

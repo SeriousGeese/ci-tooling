@@ -36,7 +36,9 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            node scripts/check-public-surface.mjs --range "${BASE}..HEAD"
+            # The base's copy of the check judges the change, so a change cannot loosen its own check.
+            git checkout -q "$BASE" -- scripts/check-public-surface.mjs
+            node scripts/check-public-surface.mjs --range "${BASE}..HEAD" --base "$BASE"
           else
             node scripts/check-public-surface.mjs
           fi

@@ -1,11 +1,11 @@
 {
-  "$comment": "What may exist in this PUBLIC repository. A tracked file matching no `paths` entry fails the public-surface check: the default home for new code is the private agent-tooling repository. Adding an entry is the acknowledgement that the path is meant to be public, and needs a code owner's approval. See docs/PUBLIC-SURFACE.md.",
+  "$comment": "What may exist in this PUBLIC repository. A tracked file matching no `paths` entry fails the public-surface check: the default home for new code is the private agent-tooling repository. Adding an entry is the acknowledgement that the path is meant to be public. Private names may only be added, and a repository may be listed only once it is public; CI enforces both. See docs/PUBLIC-SURFACE.md.",
   "paths": [
     ".claude/settings.json",
     ".gitattributes",
     ".githooks/pre-push",
-    ".github/CODEOWNERS",
     ".github/dependabot.yml",
+    ".github/workflows/auto-merge.yml",
     ".github/workflows/ci.yml",
     ".gitignore",
     "AGENTS.md",
