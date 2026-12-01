@@ -7,10 +7,16 @@ updates:
     directory: '/'
     schedule:
       interval: weekly
+    # These merge without a person, so a bad release gets a week to be noticed first.
+    cooldown:
+      default-days: 7
   - package-ecosystem: npm
     directory: '/'
     schedule:
       interval: weekly
+    # These merge without a person, so a bad release gets a week to be noticed first.
+    cooldown:
+      default-days: 7
     groups:
       dev-tooling:
         patterns: ['*']

@@ -19,6 +19,14 @@ later commit removes them), and the pull request's title and description (except
 which quote other projects). It reports locations
 and never prints the matched text, because the log is public.
 
+A pull request is judged by the base branch's copy of the check, so editing the check does not
+loosen it for that pull request. (Editing the workflow that runs it could; agents never do.) It
+also fails if it removes a private name, or lists a repository that is not public. A daily scan
+outside this repository looks for private repository names independently.
+
+**Nobody reviews by hand.** A pull request from a branch of this repository merges by itself once
+the required checks pass. Open it as a draft to hold it.
+
 It is a tripwire for mistakes, not a secrecy boundary: it cannot recognize a confidential idea,
 and the CI job runs after the branch is already visible. Secret push protection covers supported
 credential formats.
@@ -41,22 +49,23 @@ RANGE=10.0.0.0/8  # public-ok: documentation example of a private range
 ```
 
 **A new path:** add it to `paths` in `public-surface.json`. Entries match one directory level at
-a time. A code owner must approve, because this is where the public surface grows.
+a time. List it only if a public repository has to run it.
 
-**A new public repository:** add it to `publicRepositories`, also with approval.
+**A new public repository:** add it to `publicRepositories` once it is public.
 
 **Agents may** acknowledge a line that is plainly safe, such as an example value or a name that
-is already public, and must list every `public-ok` they add in the pull request description.
-**Agents must ask a person first** before adding a path or repository, removing a private name,
-weakening a rule, or acknowledging anything they are unsure about.
+is already public, and may add a path that a public repository has to run. They list both in the
+pull request description. **Agents never** weaken a rule of the check or remove a private name
+unless a person asked for that change, and they do not publish anything they are unsure about.
 
-## 3. Bypass it (the check or the approval is in the way)
+## 3. Bypass it (the check is in the way)
 
 Organization owners can bypass the branch rules. **This is a person's decision.**
 
 1. On the pull request, comment what is being bypassed and why.
-2. Select **Merge without waiting for requirements to be met**, and confirm.
-3. If the check was wrong, open a follow-up to fix it.
+2. Turn off auto-merge if it is on. GitHub hides the next option while it is.
+3. Select **Merge without waiting for requirements to be met**, and confirm.
+4. If the check was wrong, open a follow-up to fix it.
 
 GitHub records each bypass under the repository's **Settings → Rules → Rule insights**.
 
@@ -69,12 +78,6 @@ Agents use a person's login, so GitHub cannot tell them apart. This rule is what
 that is blocked stops, says which requirement is in the way, and asks.
 
 `.claude/settings.json` denies the obvious commands. It is a reminder, not the rule.
-
-## Who approves
-
-`.github/CODEOWNERS` covers the check and its configuration, the workflows, this page and the
-agent instructions. A change there needs an owner other than its author. Other pull requests need
-no approval, only passing checks.
 
 ## Maintaining the private names
 

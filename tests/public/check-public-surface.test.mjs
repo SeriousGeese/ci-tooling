@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { checkRange, checkTree, hashName, matchesPath, scanText } from '../../scripts/check-public-surface.mjs';
+import { checkConfigChange, checkRange, checkTree, hashName, matchesPath, scanText } from '../../scripts/check-public-surface.mjs';
 
 // Findings are assembled at run time, so this file does not itself trip the check.
 const at = (user, host) => [user, host].join('@');
@@ -37,6 +37,18 @@ describe('paths', () => {
     git('rm', '-rqf', 'hooks', 'a.txt');
     symlinkSync('/etc/hostname', path.join(dir, 'a.txt')); git('add', '-A');
     expect(checkTree(config, dir)).toEqual(['a.txt: not a regular file']);
+  });
+});
+
+describe('configuration changes', () => {
+  const before = { publicRepositories: ['a'], privateNameHashes: ['x', 'y'] };
+  const only = (...names) => async (r) => names.includes(r);
+  it('allows adding a name, and listing a repository that is public', async () => {
+    expect(await checkConfigChange(before, { publicRepositories: ['a', 'b'], privateNameHashes: ['y', 'x', 'z'] }, only('b'))).toEqual([]);
+  });
+  it('refuses removing a name, and listing a repository that is not public', async () => {
+    expect(await checkConfigChange(before, { publicRepositories: ['a'], privateNameHashes: ['x'] }, only())).toEqual(['public-surface.json: a private name was removed']);
+    expect(await checkConfigChange(before, { publicRepositories: ['a', 'b'], privateNameHashes: ['x', 'y'] }, only())).toEqual(['public-surface.json: a newly listed repository is not public']);
   });
 });
 
