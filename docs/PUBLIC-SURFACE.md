@@ -55,8 +55,9 @@ weakening a rule, or acknowledging anything they are unsure about.
 Organization owners can bypass the branch rules. **This is a person's decision.**
 
 1. On the pull request, comment what is being bypassed and why.
-2. Select **Merge without waiting for requirements to be met**, and confirm.
-3. If the check was wrong, open a follow-up to fix it.
+2. Turn off auto-merge if it is on. GitHub hides the next option while it is.
+3. Select **Merge without waiting for requirements to be met**, and confirm.
+4. If the check was wrong, open a follow-up to fix it.
 
 GitHub records each bypass under the repository's **Settings → Rules → Rule insights**.
 
