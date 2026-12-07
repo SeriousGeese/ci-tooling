@@ -273,6 +273,14 @@ HOLD_STACKED_BASE=""   # the non-default base ref this PR targets
 HOLD_UNMET_DEPS=""     # space-separated "#N" refs that are not merged yet
 HOLD_ORPHANS=""        # space-separated "#N" open PRs based on THIS head
 
+# ── Review-signal hold (CICD_REVIEW_SIGNAL_PATHS) ────────
+# REVIEW_GATED is the up-front answer: this PR touches a gated path, so the bot
+# pushes no fixes to it. REVIEW_SIGNAL is the merge-time answer merge_pr acted on:
+# "" (no hold), "missing", or "lookup_failed". Recorded for the same reason as
+# HOLD_LABEL: the comment reports the decision that was made, not a re-query.
+REVIEW_GATED=false
+REVIEW_SIGNAL=""
+
 # ── Why the merge did not happen, in GitHub's own words ─────────
 # The comment used to guess among three causes ("conflicts with main, a required
 # check not yet reported, or the base moved") while the real GraphQL error was
@@ -461,6 +469,60 @@ has_do_not_merge_label() {
     esac
   done
   return 1
+}
+
+# Does this PR still need its review signal? Prints exactly one of:
+#   not_needed     the hold is off, or no changed path matches CICD_REVIEW_SIGNAL_PATHS
+#   present        a path matches, and the PR carries CICD_REVIEW_SIGNAL_LABEL or an
+#                  APPROVED review of the current head commit that is still that
+#                  reviewer's latest, from an owner, member or collaborator (on a
+#                  public repo anyone can leave an approving review)
+#   missing        a path matches and there is neither
+#   lookup_failed  the PR could not be read, or the pattern could not be applied
+#
+# FAILS CLOSED like has_do_not_merge_label: an unreadable PR, an invalid pattern,
+# or a file list shorter than changedFiles (gh lists at most 100 files) all count
+# as needing a signal, never as "nothing gated here".
+review_signal_status() {
+  [ -n "$CICD_REVIEW_SIGNAL_PATHS" ] || { echo "not_needed"; return 0; }
+  local json rc=0 err_file listed total sensitive
+  err_file="$(mktemp "/tmp/pr-review-signal-${PR_NUMBER}-XXXXXX")"
+  json="$($GH_CLI pr view "$PR_NUMBER" --repo "$REPO" \
+    --json files,changedFiles,labels,latestReviews,headRefOid 2>"$err_file")" || rc=$?
+  if [ "$rc" -ne 0 ] || ! printf '%s' "$json" | jq -e '.files and .labels and .latestReviews and .headRefOid' >/dev/null 2>&1; then
+    log "review-signal lookup FAILED (rc=${rc}): $(tr '\n' ' ' < "$err_file" | cut -c1-300)"
+    rm -f "$err_file"
+    echo "lookup_failed"
+    return 0
+  fi
+  rm -f "$err_file"
+  listed="$(printf '%s' "$json" | jq '.files | length')"
+  total="$(printf '%s' "$json" | jq '.changedFiles // -1')"
+  sensitive="$(printf '%s' "$json" | jq --arg re "$CICD_REVIEW_SIGNAL_PATHS" \
+    '[.files[].path | select(test($re))] | length' 2>/dev/null)" || sensitive=""
+  case "$sensitive" in
+    ''|*[!0-9]*)
+      log "review-signal lookup FAILED: CICD_REVIEW_SIGNAL_PATHS is not a pattern jq can apply: ${CICD_REVIEW_SIGNAL_PATHS}"
+      echo "lookup_failed"
+      return 0
+      ;;
+  esac
+  if [ "$sensitive" -eq 0 ] && [ "$listed" -eq "$total" ]; then
+    echo "not_needed"
+    return 0
+  fi
+  if printf '%s' "$json" | jq -e --arg l "$CICD_REVIEW_SIGNAL_LABEL" \
+      'any(.labels[]; (.name | ascii_downcase) == ($l | ascii_downcase))' >/dev/null; then
+    echo "present"
+    return 0
+  fi
+  if printf '%s' "$json" | jq -e \
+      '.headRefOid as $h | any(.latestReviews[]; .state == "APPROVED" and .commit.oid == $h
+        and (.authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR")))' >/dev/null; then
+    echo "present"
+    return 0
+  fi
+  echo "missing"
 }
 
 # ── Stacked PRs are unsupported in this repo ────────
@@ -1144,6 +1206,12 @@ MERGE_RETRY_MERGEABLE_TIMEOUT=${MERGE_RETRY_MERGEABLE_TIMEOUT:-60}
 #
 # $1 is appended verbatim — the converge-loop call site adds its own review note.
 merge_refused_message() {
+  # The review-signal hold first, dry run or not: merge_pr reaches it before the
+  # dry-run guard, so in both modes it is the verdict, and nothing was refused.
+  if [ -n "$REVIEW_SIGNAL" ]; then
+    printf '⏸️ Review complete, CI green. Not merged: %s.%s' "$(review_signal_reason)" "${1:-}"
+    return 0
+  fi
   if [ "$CICD_DRY_RUN" = "true" ]; then
     printf '🕶️ DRY RUN — nothing was merged, and nothing was refused.\n\nCI is green and no merge-hold applied. This run stopped before asking GitHub whether it would accept the merge, so it does NOT establish that the merge would have succeeded — only that this reviewer had no reason of its own to withhold it.%s' "${1:-}"
     return 0
@@ -1156,7 +1224,21 @@ merge_refused_message() {
 # report, and calling it `blocked` would put a red-looking result on every PR the
 # shadow ever sees — including every PR the real reviewer merged.
 merge_refused_result() {
+  # Waiting on a person is a deliberate state and stays green; a failed lookup is
+  # a fault and goes red (held_lookup_failed is in finish()'s exit-1 list).
+  case "$REVIEW_SIGNAL" in
+    missing) printf 'held_awaiting_review'; return 0 ;;
+    lookup_failed) printf 'held_lookup_failed'; return 0 ;;
+  esac
   if [ "$CICD_DRY_RUN" = "true" ]; then printf 'would_merge'; else printf 'blocked'; fi
+}
+
+review_signal_reason() {
+  if [ "$REVIEW_SIGNAL" = "missing" ]; then
+    printf 'this PR changes a path that needs a second review, so auto-merge waits for the `%s` label or an approving review of the head commit' "$CICD_REVIEW_SIGNAL_LABEL"
+  else
+    printf 'the PR could not be read to check for a review signal, so the merge failed closed'
+  fi
 }
 
 # Renders MERGE_ERROR for the PR comment.
@@ -1189,12 +1271,12 @@ merge_error_oneline() {
 # PRs that GitHub's own merge-time auto-delete would have retargeted.
 merge_pr() {
   # Shadow mode never merges. The dry-run return is NOT at the top of this
-  # function: it sits below the four hold guards, just before wait_for_mergeable.
+  # function: it sits below the five hold guards, just before wait_for_mergeable.
   #
   # The safety property is unchanged — `gh pr merge` is the only mutation here
   # and it stays unreachable — but a shadow run now reaches the same HOLD verdict
-  # the real reviewer would (label, stacked base, unmet Depends-on, would-orphan).
-  # All four are read-only lookups that set the HOLD_* globals the PR comment
+  # the real reviewer would (label, stacked base, unmet Depends-on, would-orphan,
+  # review signal). All five are read-only lookups that set the globals the PR comment
   # renders. Returning above them made every shadow comment say only "would have
   # merged", which is the one thing a shadow comparison cannot use: it is not a
   # verdict, and it is not even true when a hold was in force.
@@ -1206,7 +1288,7 @@ merge_pr() {
   # run establishes, and merge_refused_message() says so rather than implying a
   # refusal that never happened.
   local merged=false
-  local blocking_label stacked_base unmet orphans
+  local blocking_label stacked_base unmet orphans signal
   local attempt=1 merge_out="" state=""
 
   MERGE_ERROR=""
@@ -1268,6 +1350,24 @@ merge_pr() {
       log "MERGE BLOCKED: PR #${PR_NUMBER} — merging would delete '${PR_HEAD_REF}' and orphan ${orphans}."
       return 1
     fi
+
+    # Review-signal hold. Re-read here, at merge time, for the label gate's reason:
+    # the signal a person adds while the review runs is exactly what lets it merge.
+    signal="$(review_signal_status)"
+    case "$signal" in
+      not_needed|present) REVIEW_SIGNAL="" ;;
+      missing)
+        REVIEW_SIGNAL="missing"
+        log "MERGE WAITING: PR #${PR_NUMBER} changes a path matching ${CICD_REVIEW_SIGNAL_PATHS} — needs the '${CICD_REVIEW_SIGNAL_LABEL}' label or an approving review of the head commit."
+        return 1
+        ;;
+      *)
+        REVIEW_SIGNAL="lookup_failed"
+        annotate error "PR #${PR_NUMBER} was not auto-merged: the review-signal lookup failed, so the gate failed closed."
+        log "MERGE BLOCKED: PR #${PR_NUMBER} — review-signal lookup failed, failing closed."
+        return 1
+        ;;
+    esac
 
     # Every hold above has now had its say, and none of them held. Stop here in
     # shadow mode: everything past this point either polls for minutes or
@@ -2091,6 +2191,23 @@ CICD_FEATURE_STAGE_DEPLOY="$(cicd_flag CICD_FEATURE_STAGE_DEPLOY false)"
 CICD_FEATURE_BEADS="$(cicd_flag CICD_FEATURE_BEADS false)"
 CICD_FEATURE_DEPENDABOT_SKIP="$(cicd_flag CICD_FEATURE_DEPENDABOT_SKIP false)"
 
+# Review-signal hold. A hold, but configured by a path pattern rather than a
+# true/false flag, because which paths need a second review is the consumer's to
+# say: an extended regex over changed file paths. Empty (the default) turns the
+# hold off, since no path can match.
+#
+# A PR that changes a matching path merges only once a person has vouched for its
+# head commit, by either the CICD_REVIEW_SIGNAL_LABEL label or an approving review
+# of the head commit from an owner, member or collaborator. Until then the bot
+# still reviews and waits for CI, but pushes no fixes of its own (a signal vouches
+# for the commits a person read, not for bot commits added after) and holds the
+# merge with a green `held_awaiting_review`.
+#
+# The label must stop vouching once the head moves. The engine cannot enforce
+# that; the consumer removes the label on every push (a `synchronize` job).
+CICD_REVIEW_SIGNAL_PATHS="${CICD_REVIEW_SIGNAL_PATHS:-}"
+CICD_REVIEW_SIGNAL_LABEL="${CICD_REVIEW_SIGNAL_LABEL:-reviewed}"
+
 # Required-check identity.
 #
 # NOT YET FULLY WIRED, and saying so here rather than letting it look finished:
@@ -2150,6 +2267,21 @@ review_may_apply_fixes() {
   [ "$CICD_DRY_RUN" = "true" ] && return 1
   [ "$automerge_eligible" = "true" ] || return 1
   llm_tier_is_paid || return 1
+  # A review signal vouches for the commits a person read; a bot fix added after
+  # it would merge unread. The run still goes on to CI and merge_pr.
+  [ "$REVIEW_GATED" = "true" ] && return 1
+  return 0
+}
+
+# True when the review-signal gate is the ONLY reason review_may_apply_fixes
+# refused: the run then carries its suggestions forward to CI and merge_pr (which
+# holds for the signal) instead of finishing comment-only.
+review_gate_only_blocks_fixes() {
+  local automerge_eligible="$1"
+  [ "$REVIEW_GATED" = "true" ] || return 1
+  [ "$CICD_DRY_RUN" = "true" ] && return 1
+  [ "$automerge_eligible" = "true" ] || return 1
+  llm_tier_is_paid || return 1
   return 0
 }
 
@@ -2184,6 +2316,8 @@ fix_skip_reason() {
     printf 'this PR declares Depends-on %s, which is not merged yet' "$HOLD_UNMET_DEPS"
   elif [ -n "$HOLD_ORPHANS" ]; then
     printf 'merging would orphan %s, which are based on this PR head' "$HOLD_ORPHANS"
+  elif [ "$REVIEW_GATED" = "true" ]; then
+    printf 'this PR changes a path that needs a second review, so the bot adds no unreviewed code of its own to it'
   else
     printf 'author not in auto-merge allowlist'
   fi
@@ -2818,6 +2952,7 @@ review:
   stacked_base: ${HOLD_STACKED_BASE:-none}
   unmet_dependencies: ${HOLD_UNMET_DEPS:-none}
   would_orphan: ${HOLD_ORPHANS:-none}
+  review_signal: ${REVIEW_SIGNAL:-none}
   merge_attempts: ${MERGE_ATTEMPTS_MADE}
   merge_error: "$(merge_error_oneline)"
   started_at: ${STARTED_AT}
@@ -2935,6 +3070,28 @@ gh pr edit <child> --base $(default_branch)
 > ⚠️ Do **not** work around this with \`gh pr merge --delete-branch\` while those PRs
 > are open — that is exactly the operation this guard exists to prevent.
 STACKEOF
+  fi
+
+  # Review-signal hold: say why a green PR is still open, and what unblocks it.
+  if [ "$REVIEW_SIGNAL" = "missing" ]; then
+    cat >> "$COMMENT_FILE" <<SIGNALEOF
+
+### ⏸️ Auto-merge waits for a review signal
+
+This PR changes a path matching \`${CICD_REVIEW_SIGNAL_PATHS}\`, and this repo merges
+changes there only after a second review:
+
+- add the \`${CICD_REVIEW_SIGNAL_LABEL}\` label once that review covers the head commit, **or** approve the head commit;
+- then re-run this review (\`gh run rerun ${GITHUB_RUN_ID:-<run-id>}\`) or merge by hand.
+SIGNALEOF
+  elif [ "$REVIEW_SIGNAL" = "lookup_failed" ]; then
+    cat >> "$COMMENT_FILE" <<SIGNALEOF
+
+### ⛔ Auto-merge held — the review-signal check could not read this PR
+
+The merge **failed closed**. Re-run this review; if it recurs on every PR, check the
+\`review-signal lookup FAILED\` line in the run log.
+SIGNALEOF
   fi
 
   # Any non-merge result gets a how-to-proceed footer. Only the infra/reviewer
@@ -3095,6 +3252,18 @@ main() {
     automerge_eligible=false
   else
     HOLD_STACKED_BASE=""
+  fi
+
+  # Review-signal gate, up front: it decides whether this run may push fixes.
+  # merge_pr re-reads it at merge time and is the real gate. Only for an eligible
+  # author, because an ineligible one never gets fixes or a merge anyway.
+  if [ "$automerge_eligible" = "true" ]; then
+    local early_signal
+    early_signal="$(review_signal_status)"
+    if [ "$early_signal" != "not_needed" ]; then
+      REVIEW_GATED=true
+      log "REVIEW SIGNAL: ${early_signal} — this PR changes a path matching ${CICD_REVIEW_SIGNAL_PATHS}; the bot will push no fixes, and merges only with the '${CICD_REVIEW_SIGNAL_LABEL}' label or an approving review of the head commit."
+    fi
   fi
 
   log "=== PR Auto-Review Start: #${PR_NUMBER} ==="
@@ -3339,6 +3508,12 @@ ${qg_failure_context}"
 
 ${suggestions}"
       CONVERGE_ATTEMPTS="$(echo "$CONVERGE_ATTEMPTS" | jq '. += [{"check":"review","result":"suggestions_only"}]' 2>/dev/null || true)"
+      if review_gate_only_blocks_fixes "$automerge_eligible"; then
+        # Gated, not ineligible: carry the suggestions into the final comment
+        # and go on to CI and merge_pr, which holds until the signal is there.
+        review_summary="$summary"
+        break
+      fi
       finish "$summary" "commented" "$iterations"
     fi
 

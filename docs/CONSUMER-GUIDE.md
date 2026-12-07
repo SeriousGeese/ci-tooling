@@ -99,6 +99,29 @@ action's `llm-max-time` input instead (seconds, applied as `curl --max-time` to
 every tier). Empty keeps the engine default of 180s, so forwarding a repository
 variable that is not defined is safe.
 
+### `CICD_REVIEW_SIGNAL_PATHS`: a second review for risky paths
+
+Green CI is not enough for some paths. PromptCI saw scanner and fix-recipe PRs
+merge on green CI minutes after opening, and every one needed a follow-up fix
+for a wrong automatic edit. Set an extended regex over changed file paths, and a
+PR that touches a match merges only once a person has vouched for its **head
+commit**:
+
+```sh
+CICD_REVIEW_SIGNAL_PATHS=^packages/(core|cli)/src/
+# CICD_REVIEW_SIGNAL_LABEL=reviewed   # the default
+```
+
+The signal is the `CICD_REVIEW_SIGNAL_LABEL` label, or an approving review of the
+head commit from an owner, member or collaborator. Until then the engine still
+reviews and waits for CI, pushes **no fixes of its own** (the signal vouches for
+what a person read), and finishes `held_awaiting_review`, which stays green. A
+failed lookup fails closed and goes red. Empty, the default, turns it off.
+
+**The label must stop vouching when the head moves, and the engine cannot do that
+for you.** Remove the label on every push, from a `pull_request: synchronize` job
+in your own repo.
+
 ## The LLM tier chain
 
 ```
@@ -214,7 +237,7 @@ says `merged` (dry-run stops before the merge and says so honestly); and LLM
 prose, since these are two non-deterministic calls to the same model. Differing
 *findings* are a real divergence; differing wording is not.
 
-### Four things that will bite, all found the hard way
+### Five things that will bite, all found the hard way
 
 1. **Name the shadow job with the `🤖 Auto-Review` prefix.** Both engines exclude
    the reviewer's own check run by exactly that prefix, and have no other way to
@@ -238,6 +261,15 @@ prose, since these are two non-deterministic calls to the same model. Differing
    *invalidates* the workflow file, and the run fails with zero jobs and no
    annotation. `administration: read` is a GitHub App scope, not an Actions
    permission, and it killed two runs that way.
+5. **An empty allowlist hides every eligible-only hold.** The shadow passes
+   `automerge-authors: ''` so it can never merge, which also makes every PR
+   ineligible. An ineligible run finishes comment-only: it never waits on CI and
+   never reaches the merge-time holds. Two of the "must agree" items, the CI
+   classification and any hold your incumbent applies only before a merge, are
+   then never compared at all. PromptCI's comparison showed this only because
+   its incumbent's hold appeared in one comment and not in the other. List your
+   incumbent's merge holds by reading its code, and confirm each one exists here
+   before you flip.
 
 Give the shadow a **narrower** `permissions:` block than the incumbent —
 `contents: read`, no `actions: write`. Dry-run is a flag inside a 2000-line
