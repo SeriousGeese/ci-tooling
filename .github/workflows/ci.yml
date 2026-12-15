@@ -83,3 +83,19 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      # Self-test of actions/engine through a real `uses:`. The tests run its
+      # script; only this proves the manifest loads and the output reaches a
+      # later step. Locally the action path is inside the checkout, so the
+      # answer must be this checkout's engine directory.
+      - id: engine
+        uses: ./actions/engine
+
+      - name: Check the engine path
+        env:
+          ENGINE_PATH: ${{ steps.engine.outputs.path }}
+        run: |
+          set -euo pipefail
+          test -n "$ENGINE_PATH"
+          test -f "${ENGINE_PATH}/pr-review.sh"
+          test "$ENGINE_PATH" = "${GITHUB_WORKSPACE}/engine"
