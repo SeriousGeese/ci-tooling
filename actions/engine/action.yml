@@ -1,0 +1,69 @@
+name: 'Review engine path'
+description: >-
+  Tells the caller where the review engine directory of this revision is, so a
+  driver script in the calling repository can run engine files itself. Runs
+  nothing from the engine and changes nothing on the runner.
+outputs:
+  path:
+    description: >-
+      Absolute path of the engine directory at the same revision as this action,
+      without a trailing slash.
+    value: ${{ steps.locate.outputs.path }}
+runs:
+  using: composite
+  steps:
+    # The runner downloads the whole repository at the pinned ref, not only this
+    # directory, so the engine sits two levels up from the action: the same
+    # derivation the other actions here use to run engine files. Pinning this
+    # action therefore pins the engine.
+    #
+    # A missing directory fails here, with a message, instead of handing the
+    # caller a path that fails later with a bare "No such file or directory".
+    - name: Locate the engine
+      id: locate
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        # A line break in a path would split the `path=` record in the output
+        # file, and one in a log line can forge a workflow command. Checked
+        # before anything is printed, and the message never repeats the path.
+        refuse_line_break() {
+          case "$1" in
+            *$'\n'* | *$'\r'*)
+              echo "::error::The $2 contains a line break. No path was set."
+              exit 1
+              ;;
+          esac
+        }
+        refuse_line_break "$ACTION_PATH" 'action path'
+
+        if [ ! -d "${ACTION_PATH}/../../engine" ]; then
+          echo "::error::No engine directory two levels above the action path (${ACTION_PATH}). No path was set."
+          exit 1
+        fi
+        if [ ! -f "${ACTION_PATH}/../../engine/pr-review.sh" ]; then
+          echo "::error::The engine directory two levels above the action path (${ACTION_PATH}) has no pr-review.sh. No path was set."
+          exit 1
+        fi
+
+        # `cd -P` follows symlinks before it applies `..`, as the checks above
+        # did. A plain `cd` cancels `actions/engine/../..` textually, so with a
+        # symlinked action directory it would enter a different engine
+        # directory from the one just checked.
+        #
+        # `pwd -W` exists only in Git Bash, where it prints the Windows form
+        # (D:/a/...) that programs other than bash can open. Elsewhere it fails
+        # and `pwd -P` answers.
+        #
+        # The trailing `x` keeps the command substitution from dropping a line
+        # break at the end of the resolved name before it can be refused.
+        engine_dir="$(cd -P "${ACTION_PATH}/../../engine" && { pwd -W 2>/dev/null || pwd -P; } && printf x)"
+        engine_dir="${engine_dir%x}"
+        engine_dir="${engine_dir%$'\n'}"
+        refuse_line_break "$engine_dir" 'resolved engine path'
+
+        printf 'path=%s\n' "$engine_dir" >> "$GITHUB_OUTPUT"
+        echo "Engine: ${engine_dir}"

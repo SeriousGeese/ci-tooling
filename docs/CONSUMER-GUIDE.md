@@ -300,6 +300,36 @@ That trade — velocity over pin safety — is real and is stated rather than hi
 repo-a takes this repo's `main` unreviewed by it. It is accepted **there and nowhere
 else**, precisely so one bad commit here cannot reach all three consumers at once.
 
+## Using the engine as a library
+
+A repository whose own driver script runs `engine/pr-review.sh` or
+`engine/llm-canary.sh` does not need a second checkout of this repository. The
+`actions/engine` action runs nothing; it only says where the engine directory
+is:
+
+```yaml
+- id: engine
+  uses: SeriousGeese/ci-tooling/actions/engine@<full sha> # vX.Y.Z
+- run: node scripts/my-driver.mjs
+  env:
+    REVIEW_ENGINE: ${{ steps.engine.outputs.path }}/pr-review.sh
+```
+
+`path` is the absolute path of `engine/` at the same commit as the action, so
+the pin on that one line is the pin on the engine. The step fails if the
+directory or `pr-review.sh` is not there.
+
+Pin a **full commit SHA** and put the version tag in the trailing comment. If
+your repository has the `github-actions` ecosystem enabled in its Dependabot
+configuration, Dependabot opens pull requests that update the SHA and the
+comment together, so the engine stays current without a hand edit. Without
+that entry nothing updates the pin. A `ref:` input to `actions/checkout` is
+not updated by Dependabot either way.
+
+The engine needs the same tools here as under `actions/pr-review`: `bash`, `jq`
+and a working `gh`. Run `actions/resolve-gh` first if the driver relies on
+`$GH_CLI`.
+
 ## Verifying an adoption
 
 ```bash
