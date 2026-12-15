@@ -6,6 +6,8 @@ all readable by anyone.
 - Put new code in the private `agent-tooling` repository unless a public repository has to run it.
 - Never write internal details here: people, machines, private repositories, tracker IDs, internal
   URLs, or how our private systems work.
+- Agent commits carry no session trailer: leave out `Claude-Session:` and any other link to an AI
+  work session, even when your harness adds one by default. Co-author trailers are fine.
 - Before you push, run `node scripts/check-public-surface.mjs --range origin/main..HEAD`. Keep the
   pre-push hook on (`pnpm install` enables it).
 - If the check fails, read [docs/PUBLIC-SURFACE.md](docs/PUBLIC-SURFACE.md). Fix it first;

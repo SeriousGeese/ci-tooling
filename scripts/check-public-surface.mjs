@@ -33,6 +33,9 @@ const SHAPES = [
   ['a private network address', /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b/g, () => false],
   ['an internal host name', /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:ts\.net|lan|internal|home\.arpa)\b/gi, () => false],
   ['a tracker ID', /\b[A-Za-z]{2,8}-(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)[a-z0-9]{5}\b/g, () => false],
+  // A link to a private AI work session, such as the session trailer a coding agent adds to its
+  // commits by default. Only its owner can open it, and its address names that session.
+  ['a work-session link', /\bclaude\.ai\/(?:code\/session_|chat\/)[A-Za-z0-9_-]+/gi, () => false],
 ];
 
 /** Findings for one piece of text. A line carrying `public-ok: <reason>` is acknowledged. */

@@ -60,6 +60,8 @@ describe('content', () => {
     ['private address', join('192.', '168.1.4')],
     ['tailnet host', join('box.tail1.ts', '.net')],
     ['tracker ID', join('abc', '-x1y2z')],
+    ['work-session link', join('Session-Link: https://claude', '.ai/code/session_01AbCdEf')],
+    ['chat link', join('see https://claude', '.ai/chat/0a1b2c3d-4e5f')],
     ['unlisted repository', join('Serious', 'Geese/other-repo')],
     ['private name', 'the SecretProj deploy'],
     ['private name inside a word', 'fix/secretproj-12'],
@@ -69,6 +71,7 @@ describe('content', () => {
   it.each([
     'plain prose, utf-8, ubuntu-22, node-22', at('bot', 'users.noreply.github.com'), at('support', 'github.com'), at('noreply', 'anthropic.com'), 'git@github.com:o/r', 'SeriousGeese/ci-tooling/actions/x@abc',
     'SeriousGeese/ci-tooling.git', at('t', 'example.com'), '8.8.8.8', 'projection, secret project',
+    'https://claude.com/claude-code', 'https://docs.claude.com/en/docs',
   ])('allows %s', (text) => { expect(scan(text)).toEqual([]); });
 
   it('never prints what it matched', () => {
@@ -93,5 +96,20 @@ describe('a commit range', () => {
     const found = checkRange(config, `${base}..HEAD`, dir);
     expect(found).toHaveLength(3);
     expect(found.join('\n')).toMatch(/message.*a private name[\s\S]*private network address[\s\S]*extra\.txt: not in/);
+  });
+
+  it('finds a work-session link in a commit message trailer, naming the commit', () => {
+    const { dir, git, write } = repo();
+    write('a.txt', 'one\n'); git('add', '-A'); git('commit', '-qm', 'first');
+    const base = git('rev-parse', 'HEAD').trim();
+    write('a.txt', 'two\n'); git('add', '-A');
+    const trailers = join('Co-Authored-By: Bot <', at('noreply', 'anthropic.com'), '>\nSession-Link: https://claude', '.ai/code/session_01AbCdEf');
+    git('commit', '-q', '-m', 'change a', '-m', trailers);
+    const sha = git('rev-parse', '--short', 'HEAD').trim();
+    expect(checkTree(config, dir)).toEqual([]);
+    const found = checkRange(config, `${base}..HEAD`, dir);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toContain(sha);
+    expect(found[0]).toMatch(/message:\d+: a work-session link$/);
   });
 });
