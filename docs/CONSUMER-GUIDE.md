@@ -330,6 +330,235 @@ The engine needs the same tools here as under `actions/pr-review`: `bash`, `jq`
 and a working `gh`. Run `actions/resolve-gh` first if the driver relies on
 `$GH_CLI`.
 
+## The read-only review
+
+`actions/pr-review-read-only` reviews a pull request with a model and posts the
+result as a native pull-request review. It is a different thing from
+`actions/pr-review` above: it cannot patch, push, approve or merge. It posts one
+of two things, and nothing else:
+
+- **COMMENT** when the change is clean or has only `minor` findings. They are
+  listed, and repeated in a fenced JSON block that the next review reads back.
+- **REQUEST_CHANGES** when a finding is `blocking`: security, data loss or
+  corruption, cross-tenant data exposure, or a crash on a common path. Also
+  when the pull request cannot be machine-reviewed at all (too large, a binary
+  file type the base branch does not track): a maintainer then reviews by hand
+  and dismisses the review with a reason.
+
+Whether a finding blocks is derived from its severity alone, never taken from
+the model. A re-review dismisses the reviewer's own earlier REQUEST_CHANGES. A
+head whose changed hunks match the newest review is not reviewed again, so a
+rebase or a re-run costs no model call. A draft is skipped. When the reviewer
+itself fails (an outage, a timeout) nothing is posted.
+
+### Adopting it: two jobs
+
+The action has two halves and is meant to run as two jobs, so that no job holds
+both the provider key and a token that can write to the pull request:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.review.outputs.result }}
+      verdict: ${{ steps.review.outputs.verdict }}
+      provider: ${{ steps.review.outputs.provider }}
+      provider-class: ${{ steps.review.outputs.provider-class }}
+    steps:
+      - id: review
+        uses: SeriousGeese/ci-tooling/actions/pr-review-read-only@<full sha> # vX.Y.Z
+        with:
+          mode: review
+          pr-number: ${{ github.event.pull_request.number }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          openrouter-model: ${{ vars.OPENROUTER_MODEL }}
+          openrouter-fallback-model: ${{ vars.OPENROUTER_FALLBACK_MODEL }}
+          llm-max-time: '540'
+
+  review-post:
+    needs: [review]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: SeriousGeese/ci-tooling/actions/pr-review-read-only@<full sha> # vX.Y.Z
+        with:
+          mode: post
+          pr-number: ${{ github.event.pull_request.number }}
+          result: ${{ needs.review.outputs.result }}
+```
+
+That is a complete adoption with the built-in prompt. Pin both `uses:` lines to
+the same **full commit SHA**; the pin covers the reviewer, its prompt and its
+rules, because the action runs the engine files of its own revision.
+
+| job | holds | may do | cannot do |
+|---|---|---|---|
+| `review` | the provider key; a token with `contents: read` and `pull-requests: read` | read the pull request, its reviews and its git objects; call the model | write anything to GitHub |
+| `review-post` | a token with `pull-requests: write`; no provider key | post one review on that pull request; dismiss this reviewer's own stale REQUEST_CHANGES | call the model; approve; push; touch another pull request |
+
+The runner needs `node` 20 or newer, `git`, `bash`, `jq` and `python3`, which
+GitHub's hosted Ubuntu runners have. Neither job needs a checkout.
+
+`mode: single` runs both halves in one job. That job then holds the provider key
+and a write token together (in separate steps: the post step is never bound the
+key). Use it only where two jobs are not worth their cost to you.
+
+### Your own prompt
+
+The built-in prompt is generic and names no product. To review against your own
+conventions, keep a prompt file in your repository and name it with
+`prompt-file`. Take it from a ref the pull request cannot change:
+
+```yaml
+      - uses: actions/checkout@<full sha> # vX.Y.Z
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/review-prompt.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: review
+        uses: SeriousGeese/ci-tooling/actions/pr-review-read-only@<full sha> # vX.Y.Z
+        with:
+          mode: review
+          prompt-file: .github/review-prompt.md
+          # ...as above
+```
+
+Start from `engine/review-read-only-prompt.md` and replace its `Conventions:`
+paragraph. Keep the rest: it is the contract the reviewer's answer is checked
+against (the JSON shape, the two severities, how an anchor is cited). A prompt
+checked out from the pull request's head lets a pull request write its own
+reviewer's instructions.
+
+### Inputs and outputs
+
+| input | half | meaning |
+|---|---|---|
+| `mode` | both | `review`, `post` or `single`. Required, no default. |
+| `pr-number` | both | The pull request. Head, base and text are read from GitHub by this number. |
+| `github-token` | both | Empty uses the job's own token. |
+| `openrouter-api-key` | review | The provider key. `mode: post` refuses to start if it is given one. |
+| `openrouter-model`, `openrouter-fallback-model` | review | The paid model, the only one that may issue a verdict, and the fallback, whose answer is never posted. |
+| `llm-max-time` | review | Seconds for one model request. The engine default of 180 is short for a large pull request. |
+| `prompt-file` | review | Your prompt. Empty uses the built-in one. |
+| `required` | review | Only the exact text `false` relaxes anything: see below. |
+| `generated-paths` | review | Exact paths of generated files (lockfiles, snapshots), one a line, reviewed by their diff only. |
+| `reviewer-logins` | both | Set it, in both halves, when the token is not the workflow's own: the logins whose reviews are this reviewer's. |
+| `result` or `result-file` | post | The review half's result. Exactly one of them. |
+
+| output | from | meaning |
+|---|---|---|
+| `result` | review | The result document, one line of JSON. Empty if the review failed. |
+| `result-file` | review | A file on the review job's runner holding the same document. |
+| `verdict` | review | `approved`, `changes-requested`, `skipped`, `no-verdict-not-required`, `no-verdict` or `error`: what the reviewer concluded. |
+| `provider` | review | `answered`, `refused` (an outage) or empty. |
+| `provider-class` | review | With `refused`: `refused` (402), `quota` (429), `provider-error` (5xx), `timeout` or `malformed`. |
+| `outcome` | post | `clean`, `findings` or `unreviewed` when a review was posted; `skipped` when nothing was. |
+| `skipped`, `review-id` | post | Whether nothing was posted, and the id of the posted review. |
+
+**When the provider is down.** By default an outage fails the `review` job. With
+`required: 'false'` an outage (out of credits, rate limited, a 5xx, a timeout,
+an answer that is not a review) ends the job green with a warning and
+`verdict: no-verdict-not-required`; the post job then posts nothing. A
+misconfiguration (no key, a rejected key, a model that does not exist) and any
+failure that is not the provider's are red either way. If your gate requires
+the review on some pull requests and not others, compute `required` from the
+same source the gate reads, and make the gate refuse `no-verdict-not-required`
+wherever it requires the review.
+
+**What makes a REQUEST_CHANGES block.** GitHub does not block a merge on a
+review from the workflow's own token unless your rules say so. This action
+posts the review; it does not ship the check that fails while one stands. Your
+gate has to read the pull request's reviews and fail while a review that
+starts with the marker line (`<!-- seriousgeese-pr-review:v2 ...`), from the
+reviewer's login, is in the state `CHANGES_REQUESTED`.
+
+### What crosses between the jobs
+
+One document: the `result` output. It names the repository, the pull request
+and the head commit that was reviewed, and holds the reviewer's summary and
+findings as data. It holds no rendered text, no review event and no token.
+
+The post half does not trust its shape. Before it sends anything it checks every
+field against the same bounds the review half applies and refuses unknown
+fields. It derives what can be derived: whether a finding blocks comes from its
+severity, the review event from the findings, and the review body is rendered
+there, with every piece of reviewer text escaped so it cannot mention, link or
+forge the marker. Then it reads the pull request and posts nothing if the head
+has moved, if it is a draft or closed, or if the newest review already read the
+same hunks, so running the post job twice posts once.
+
+A job output larger than about 100 KB cannot be handed to the next job safely,
+so a result that large leaves `result` empty, with a warning, and the post job
+fails. That takes dozens of long findings. To have no limit, pass the file
+instead: upload `steps.review.outputs.result-file` as an artifact, download it
+in the post job, and give its path as `result-file`. GitHub also withholds a job
+output that contains a secret's value; the post job fails on that too. It never
+reads "no result" as "nothing to post".
+
+### What it never does
+
+- **It never checks out or runs the pull request's code.** The review half
+  fetches git objects into a scratch clone with no working tree and reads them
+  as data, with hooks, filters, external diff drivers and submodules off. It
+  runs no script, build or package install of the repository.
+- **The step that calls the model needs no write token.** Its GitHub client
+  refuses any request but a GET before a byte is sent, and its git commands only
+  fetch and read. Give the job `pull-requests: read`.
+- **Secrets arrive through `env:`.** No input is interpolated into script text.
+  `git` and the file scan are not handed the provider key; only the model call
+  is. The post step is never bound the key.
+- **A pull request cannot widen its own review.** Which binary file types count
+  as tracked assets is read from the base commit's `.gitattributes`, and the
+  generated paths come from your workflow's `generated-paths`.
+
+### What you may trust from its outputs
+
+The driver, its rules and the built-in prompt run from the pinned revision of
+this repository, so a pull request cannot rewrite them. That is narrower than
+"the outputs are trustworthy", because on a `pull_request` event **the workflow
+file itself comes from the pull request**. A pull request that edits your
+workflow can replace the `uses:` line, change an input, or write the job's
+outputs by hand.
+
+So:
+
+- **Trust** `verdict`, `provider` and `provider-class` from a run whose head
+  commit changes nothing under `.github/` (workflows and local actions), and
+  nothing else the review job reads from a checkout, such as your prompt file
+  if you take it from the head against the advice above. For such a run they
+  are what the pinned driver decided. If the review job checks nothing out and
+  uses only pinned actions, `.github/` is the whole list.
+- **Do not trust** them from a run whose head changes those paths. Judge the
+  commit, not the pull request: compare the event's head commit with your
+  default branch, in a job that runs your default branch's copy of the rule and
+  holds no provider key. A job that acts on these outputs outside the pull
+  request (opening or closing an alert, counting failures across runs) needs
+  that check first; one that only fails the same pull request does not.
+- **Count only real outages.** `provider-class` `malformed` and `timeout` can be
+  provoked by the content of a diff, so an alert that counts refusals should
+  count `refused`, `quota` and `provider-error` only.
+- **Never trust the text.** The summary and findings in `result` are model
+  output about the pull request's content. The post half treats them as data;
+  do the same if you read the document yourself.
+- **The post job trusts the review job's decision, not its shape.** A review job
+  that was subverted could have a clean result posted, which would dismiss this
+  reviewer's standing REQUEST_CHANGES. It could not approve, push, post on
+  another pull request, or post for a head that is no longer the head.
+
 ## Verifying an adoption
 
 ```bash

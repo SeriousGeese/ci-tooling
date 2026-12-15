@@ -1,0 +1,214 @@
+name: 'Read-only PR review'
+description: >-
+  Reviews one pull request with a model and posts the result as a native
+  pull-request review: COMMENT, or REQUEST_CHANGES for a blocking finding. It
+  never checks out, builds or runs the pull request's code, and it cannot
+  patch, push, approve or merge. Meant to run as two jobs: `mode: review`
+  (provider key, read-only token) and `mode: post` (write token, no key).
+inputs:
+  mode:
+    description: >-
+      Which half runs. `review` reads the pull request, asks the model and
+      sets the `result` output; it only ever reads GitHub. `post` validates a
+      `result` and posts the review; it makes no model call. `single` runs
+      both in one job, which then holds the provider key and a write token
+      together. There is no default: the caller says which.
+    required: true
+  pr-number:
+    description: >-
+      The pull request to review, as a plain decimal number. Its head, base
+      and text are read from GitHub by that number, never taken from inputs.
+    required: true
+  github-token:
+    description: >-
+      Token for the GitHub API and for fetching the pull request's git
+      objects. Empty uses the job's own token. `review` needs contents and
+      pull-requests READ; `post` needs pull-requests WRITE.
+    required: false
+    default: ''
+  openrouter-api-key:
+    description: >-
+      Provider key for the model call. Used by `review` and `single` only;
+      `post` refuses to start when it is handed one.
+    required: false
+    default: ''
+  openrouter-model:
+    description: 'Model id of the paid tier, the only tier that may issue a verdict. Empty keeps the engine default.'
+    required: false
+    default: ''
+  openrouter-fallback-model:
+    description: >-
+      Model id of the fallback tier. An answer from it never becomes a review;
+      it only tells an outage of the paid tier from other failures. Empty
+      keeps the engine default.
+    required: false
+    default: ''
+  llm-max-time:
+    description: >-
+      Seconds one model request may take. Empty keeps the engine default of
+      180, which is short for a large pull request. A whole review has twelve
+      minutes for all of its requests.
+    required: false
+    default: ''
+  prompt-file:
+    description: >-
+      Path on the runner of the reviewer's prompt, read as text. Empty uses
+      the built-in generic prompt, which names no product. Take the file from
+      a ref the pull request cannot change (the base branch), or the pull
+      request writes its own reviewer's instructions.
+    required: false
+    default: ''
+  required:
+    description: >-
+      Whether the caller requires this review. Only the exact text `false`
+      relaxes anything: a provider outage then ends the step green with a
+      warning and the verdict `no-verdict-not-required`. Any other value,
+      empty included, fails the step on an outage.
+    required: false
+    default: 'true'
+  generated-paths:
+    description: >-
+      Exact repository-relative paths of generated files (lockfiles,
+      snapshots, goldens), one a line, reviewed by their diff only whatever
+      their size. Added to the built-in `package-lock.json`.
+    required: false
+    default: ''
+  reviewer-logins:
+    description: >-
+      Logins whose reviews count as this reviewer's own, separated by commas
+      or line breaks. Empty means the workflow token's `github-actions[bot]`.
+      Set it when `github-token` belongs to an app or a machine user, in both
+      halves alike.
+    required: false
+    default: ''
+  result:
+    description: >-
+      `post` only: the `result` output of the review half, passed as a job
+      output. Give this or `result-file`, not both.
+    required: false
+    default: ''
+  result-file:
+    description: >-
+      `post` only: path of a file holding the result, for a caller that
+      passes it as an artifact instead of a job output.
+    required: false
+    default: ''
+outputs:
+  result:
+    description: >-
+      The result document of the review half, as one line of JSON. Empty when
+      the review failed, or when the document is over 100 KB (then only
+      `result-file` holds it). It holds reviewer text about the pull request:
+      treat it as untrusted data and hand it to `mode: post` only.
+    value: ${{ steps.review.outputs.result }}
+  result-file:
+    description: 'Path on the review job''s runner of a file holding the same document, at any size.'
+    value: ${{ steps.review.outputs.result_file }}
+  verdict:
+    description: >-
+      What the review half decided: approved, changes-requested, skipped,
+      no-verdict-not-required, no-verdict or error. It says what the reviewer
+      concluded, not that a review was posted.
+    value: ${{ steps.review.outputs.verdict }}
+  provider:
+    description: >-
+      Whether the provider answered: `answered` (the paid tier produced the
+      review), `refused` (an outage: nothing was reviewed) or empty (the
+      provider was not asked, or the failure was not the provider's).
+    value: ${{ steps.review.outputs.provider }}
+  provider-class:
+    description: >-
+      With `provider` = `refused`, the class of the outage: refused, quota,
+      provider-error, timeout or malformed. Empty otherwise.
+    value: ${{ steps.review.outputs.provider_class }}
+  outcome:
+    description: >-
+      What the post half did: clean, findings or unreviewed (a review was
+      posted), or skipped (nothing was posted).
+    value: ${{ steps.post.outputs.outcome }}
+  skipped:
+    description: '`true` when the post half posted nothing, `false` when it posted a review.'
+    value: ${{ steps.post.outputs.skipped }}
+  review-id:
+    description: 'The id of the review the post half posted, or empty.'
+    value: ${{ steps.post.outputs.review_id }}
+runs:
+  using: composite
+  steps:
+    # An unknown mode would match neither step below and the action would end
+    # green having done nothing, so it is refused first.
+    #
+    # The post half is refused a provider key for the same reason it exists:
+    # the job that can write to the pull request is the one job that must not
+    # be able to reach the model. Only whether a key was given arrives here,
+    # never the key.
+    - name: Check the mode
+      shell: bash
+      env:
+        REVIEW_MODE: ${{ inputs.mode }}
+        HAS_PROVIDER_KEY: ${{ inputs.openrouter-api-key != '' }}
+      run: |
+        set -euo pipefail
+        case "$REVIEW_MODE" in
+          review | single) ;;
+          post)
+            if [ "$HAS_PROVIDER_KEY" = "true" ]; then
+              echo "::error::mode 'post' was given openrouter-api-key. The post half makes no model call: remove the key from this job."
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::mode must be 'review', 'post' or 'single'."
+            exit 1
+            ;;
+        esac
+
+    # THE REVIEW HALF. Every secret and every input reaches the script through
+    # `env:`; nothing is interpolated into the script text. The engine files
+    # run from this action's own pinned checkout, two levels up, so pinning
+    # this action pins the reviewer, its prompt and its rules.
+    #
+    # It never checks the pull request out. The script fetches the git objects
+    # into a scratch clone with no working tree and reads them as data.
+    #
+    # The cross-provider tier is off: only the paid tier may issue a verdict,
+    # so an advisory tier would spend its time budget for nothing.
+    - name: Review
+      id: review
+      if: ${{ inputs.mode == 'review' || inputs.mode == 'single' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token || github.token }}
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        OPENROUTER_MODEL: ${{ inputs.openrouter-model }}
+        OPENROUTER_FALLBACK_MODEL: ${{ inputs.openrouter-fallback-model }}
+        PR_REVIEW_LLM_MAX_TIME: ${{ inputs.llm-max-time }}
+        PR_REVIEW_CROSS_PROVIDER: 'false'
+        REVIEW_PR_NUMBER: ${{ inputs.pr-number }}
+        REVIEW_PROMPT_FILE: ${{ inputs.prompt-file }}
+        REVIEW_REQUIRED: ${{ inputs.required }}
+        REVIEW_GENERATED_PATHS: ${{ inputs.generated-paths }}
+        REVIEW_BOT_LOGINS: ${{ inputs.reviewer-logins }}
+        REVIEW_RESULT_OUT: ${{ runner.temp }}/pr-review-read-only/result.json
+        ACTION_PATH: ${{ github.action_path }}
+      run: node "${ACTION_PATH}/../../engine/review-read-only.mjs" review
+
+    # THE POST HALF. No provider key is bound here, in any mode. It validates
+    # the result document field by field before it sends anything, and it can
+    # only post COMMENT or REQUEST_CHANGES on the pull request and head the
+    # document names.
+    #
+    # In `single` mode the document comes from the step above as a file; in
+    # `post` mode from the caller, as the `result` text or a `result-file`.
+    - name: Post
+      id: post
+      if: ${{ inputs.mode == 'post' || inputs.mode == 'single' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token || github.token }}
+        REVIEW_PR_NUMBER: ${{ inputs.pr-number }}
+        REVIEW_BOT_LOGINS: ${{ inputs.reviewer-logins }}
+        REVIEW_RESULT: ${{ inputs.mode == 'post' && inputs.result || '' }}
+        REVIEW_RESULT_FILE: ${{ inputs.mode == 'post' && inputs.result-file || steps.review.outputs.result_file }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: node "${ACTION_PATH}/../../engine/review-read-only.mjs" post

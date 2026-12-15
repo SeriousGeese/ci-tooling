@@ -18,6 +18,7 @@
     "docs/CONSUMER-GUIDE.md",
     "docs/PUBLIC-SURFACE.md",
     "engine/*.jq",
+    "engine/*.md",
     "engine/*.mjs",
     "engine/*.py",
     "engine/*.sh",

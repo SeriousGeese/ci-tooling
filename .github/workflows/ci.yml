@@ -99,3 +99,43 @@ jobs:
           test -n "$ENGINE_PATH"
           test -f "${ENGINE_PATH}/pr-review.sh"
           test "$ENGINE_PATH" = "${GITHUB_WORKSPACE}/engine"
+
+      # Self-test of actions/pr-review-read-only through a real `uses:`. The
+      # tests run its engine files; only this proves the manifest loads, the
+      # inputs reach the script and the outputs reach a later step.
+      #
+      # It runs the post half on a document that says there is nothing to
+      # post. That path makes no request, so it needs no provider key and no
+      # token beyond this job's own read-only one. The review half is not run
+      # here: it needs a provider key and a pull request to read.
+      - id: review-nothing
+        uses: ./actions/pr-review-read-only
+        with:
+          mode: post
+          pr-number: '1'
+          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped"}'
+
+      # The same half on a document it must refuse. The step is allowed to
+      # fail so that the check below can require that it did.
+      - id: review-refused
+        continue-on-error: true
+        uses: ./actions/pr-review-read-only
+        with:
+          mode: post
+          pr-number: '1'
+          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"post","event":"APPROVE"}'
+
+      - name: Check the read-only review's post half
+        env:
+          NOTHING_OUTCOME: ${{ steps.review-nothing.outputs.outcome }}
+          NOTHING_SKIPPED: ${{ steps.review-nothing.outputs.skipped }}
+          NOTHING_REVIEW_ID: ${{ steps.review-nothing.outputs.review-id }}
+          REFUSED_STEP: ${{ steps.review-refused.outcome }}
+          REFUSED_OUTCOME: ${{ steps.review-refused.outputs.outcome }}
+        run: |
+          set -euo pipefail
+          test "$NOTHING_OUTCOME" = "skipped"
+          test "$NOTHING_SKIPPED" = "true"
+          test -z "$NOTHING_REVIEW_ID"
+          test "$REFUSED_STEP" = "failure"
+          test -z "$REFUSED_OUTCOME"

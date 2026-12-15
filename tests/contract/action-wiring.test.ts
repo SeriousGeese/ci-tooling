@@ -21,7 +21,7 @@ const actions = readdirSync(actionsDir).filter((d) =>
 
 describe('composite actions', () => {
   it('every action directory has an action.yml', () => {
-    expect(actions.sort()).toEqual(['ci-gate', 'engine', 'pr-review', 'resolve-gh']);
+    expect(actions.sort()).toEqual(['ci-gate', 'engine', 'pr-review', 'pr-review-read-only', 'resolve-gh']);
   });
 
   for (const name of actions) {
@@ -111,7 +111,7 @@ describe('composite actions', () => {
         readFileSync(path.join(actionsDir, n, 'action.yml'), 'utf8'),
       ),
     );
-    expect(runsEngine.sort()).toEqual(['ci-gate', 'engine', 'pr-review', 'resolve-gh']);
+    expect(runsEngine.sort()).toEqual(['ci-gate', 'engine', 'pr-review', 'pr-review-read-only', 'resolve-gh']);
   });
 
   it('pr-review reads .cicd/config.env from the BASE commit, never the PR head', () => {
