@@ -1,0 +1,27 @@
+# Beads (bd) configuration for this repository. Every setting can also come from a BD_*
+# environment variable or a command-line flag.
+#
+# This repository is PUBLIC. Only this file, metadata.json and .gitignore are tracked here.
+# Issue data lives in a local embedded Dolt database (.beads/embeddeddolt, ignored) and syncs
+# with a private DoltHub database, never with the git remote. Do not export issues into the
+# repository and do not commit issues.jsonl.
+#
+# bd rewrites this file when it changes a setting (it normalizes keys into the nested form
+# used below) and may commit it to the current branch. Check `git status` and `git log` after
+# any `bd config set` or `bd dolt remote` command.
+
+# Issues are named cit-<hash>.
+issue-prefix: "cit"
+
+# `bd bootstrap` clones the issue database from this URL. It must name DoltHub: bd otherwise
+# fills in the git origin, which would sync issue data to this public repository.
+sync:
+    remote: "https://doltremoteapi.dolthub.com/strickdd/CiToolingBeads"
+
+# No JSONL export: issue data must never be written into the working tree.
+export:
+    auto: false
+
+# Database backups stay local and are never pushed with git.
+backup:
+    git-push: false
