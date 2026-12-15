@@ -19,3 +19,34 @@ all readable by anyone.
 - Consumers pin commits by SHA. Do not rewrite `main`.
 
 Verify with `pnpm test`, `pnpm lint` and `pnpm shellcheck`.
+
+## Issue tracking
+
+Maintainers track this repository's work with [beads](https://github.com/steveyegge/beads)
+(`bd`). Issues are named `cit-<hash>`. The issue database is a private DoltHub database; it syncs
+with `bd dolt pull` and `bd dolt push`, never with git. Outside contributors cannot reach it, so
+they file GitHub issues instead.
+
+Only `.beads/config.yaml`, `.beads/metadata.json` and `.beads/.gitignore` are tracked. Never
+commit issue data or export it into the working tree: no `issues.jsonl`, and keep `export.auto`
+off. `bd config set` and `bd dolt remote` may rewrite `.beads/config.yaml` and commit it to the
+current branch, so check `git status` and `git log` after running them.
+
+One-time setup on each machine:
+
+1. Install `dolt` and `bd`.
+2. `dolt login`, with an account that has access to the issue database.
+3. `bd bootstrap --yes` in the repository root. It clones the database named by `sync.remote`.
+4. `git config beads.role maintainer`.
+
+Workflow:
+
+1. `bd dolt pull`.
+2. `bd ready` to find work, `bd show <id>` to read it.
+3. `bd update <id> --claim`.
+4. `bd note <id> "..."` as you go.
+5. `bd close <id> --reason "..."` with the evidence: the pull request, and the checks that passed.
+6. `bd dolt push`.
+
+Programs and decisions that span several repositories are tracked in the organization's own
+issue database, not here.

@@ -2,3 +2,6 @@ node_modules/
 .DS_Store
 *.tsbuildinfo
 coverage/
+
+# Beads workspace lock (runtime)
+/.beads.gate.lock
