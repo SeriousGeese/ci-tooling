@@ -50,5 +50,9 @@ Workflow:
 5. `bd close <id> --reason "..."` with the evidence: the pull request, and the checks that passed.
 6. `bd dolt push`.
 
-Programs and decisions that span several repositories are tracked in the organization's own
-issue database, not here.
+Programs that span several repositories, decisions that bind several of them, and cross-repository
+milestones are tracked in the organization's own issue database, not here. A change to this
+repository's code is still an issue in this repository's database, linked to the organization
+issue that tracks it. Maintainers find the rules for what goes where, and how to reach and link
+that database, in the shared doc `org-beads.md` in the private `agent-tooling` repository
+(docs/agents/shared/).
