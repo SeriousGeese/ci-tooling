@@ -2148,16 +2148,20 @@ export async function publishReview({ env = process.env, api, result, log = mess
   assert(doc.repository === context.repository && doc.pr === context.pr, 'The review result is for another pull request');
   const reason = failure => String(/** @type {Error} */ (failure)?.message ?? failure);
   /**
-   * Write the step outputs. A failure to write them is its own kind of failure (`stage: 'output'`):
-   * everything before it was done, and `done` says what that was.
+   * Write the step outputs. A failure to write them is its own kind of failure (`stage: 'output'`).
+   * `before` says what was done before it; `after` is appended (another file that failed). The
+   * error keeps two ids apart: `published`, the review that is on the pull request, and
+   * `reviewId`, the covering review the outputs would have reported, which may be none.
+   * @param {{ outcome: string, skipped: boolean, reviewId: number | null }} facts
+   * @param {{ before?: string, after?: string, published?: number }} [said]
    */
-  const finish = (facts, done = '') => {
+  const finish = (facts, { before = '', after = '', published } = {}) => {
     if (env.GITHUB_OUTPUT) {
       try {
         writeFileSync(env.GITHUB_OUTPUT, `outcome=${facts.outcome}\nskipped=${facts.skipped ? 'true' : 'false'}\nreview_id=${facts.reviewId ?? ''}\n`, { flag: 'a' });
       } catch (failure) {
-        throw Object.assign(new Error(`${done}The step outputs (outcome, skipped, review-id) could not be written to GITHUB_OUTPUT: ${reason(failure)}`),
-          { stage: 'output', published: facts.reviewId ?? undefined, cause: failure });
+        throw Object.assign(new Error(`${before}The step outputs (outcome, skipped, review-id) could not be written to GITHUB_OUTPUT: ${reason(failure)}${after}`),
+          { stage: 'output', published, reviewId: facts.reviewId, cause: failure });
       }
     }
     return facts;
@@ -2198,29 +2202,53 @@ export async function publishReview({ env = process.env, api, result, log = mess
   /**
    * Dismiss the stale blocks now that review `id` stands. Before EACH dismissal the covering review
    * and the pull request are read again; once either is no longer what this run acts for, nothing
-   * more is dismissed.
+   * more is dismissed. Returns what happened, by review id: `dismissed`, `left` (superseded, and
+   * still standing because it stopped) and `unplaced` (no valid commit, never dismissed).
    */
   const reconcile = async id => {
     const unplaced = unplacedRequests(prior, id);
+    const stale = staleRequests(prior, id, doc.headSha);
+    /** @type {number[]} */
+    const dismissed = [];
+    const tally = () => ({ dismissed, left: stale.map(review => review.id).filter(staleId => !dismissed.includes(staleId)), unplaced: unplaced.map(review => review.id) });
     if (unplaced.length > 0) {
       log(`::notice title=Review left standing::Review(s) ${unplaced.map(review => review.id).join(', ')} by this reviewer request changes, and GitHub gives no valid ` +
         'commit for them. They cannot be shown to be superseded, so they were not dismissed. A maintainer dismisses them.');
     }
-    for (const stale of staleRequests(prior, id, doc.headSha)) {
+    for (const one of stale) {
       if (!(await covering(id))) {
         log(`::notice title=Reconciliation stopped::Review ${id} no longer stands for this head, base and hunks (it was dismissed or replaced). ` +
-          `Stale review ${stale.id} and any after it were left standing.`);
-        return;
+          `Stale review ${one.id} and any after it were left standing.`);
+        return tally();
       }
       const now = await moved();
       if (now) {
-        log(`PR #${context.pr} ${now}: stale review ${stale.id} and any after it are left for the run of the new snapshot.`);
-        return;
+        log(`PR #${context.pr} ${now}: stale review ${one.id} and any after it are left for the run of the new snapshot.`);
+        return tally();
       }
-      await client(`${prefix}/pulls/${context.pr}/reviews/${stale.id}/dismissals`, 'PUT', {
+      await client(`${prefix}/pulls/${context.pr}/reviews/${one.id}/dismissals`, 'PUT', {
         message: `Superseded by review ${id} of head ${doc.headSha.slice(0, 12)}.`, event: 'DISMISS' });
-      log(`Dismissed stale review ${stale.id}.`);
+      dismissed.push(one.id);
+      log(`Dismissed stale review ${one.id}.`);
     }
+    return tally();
+  };
+  /**
+   * What reconciliation and the last look did, as sentences for a diagnostic. Only what happened:
+   * nothing is said to be dismissed that was not, and no confirmation is claimed without one.
+   * @param {{ dismissed: number[], left: number[], unplaced: number[] }} done @param {number | null} coveringId
+   */
+  const account = ({ dismissed, left, unplaced }, coveringId) => {
+    const ids = list => list.join(', ');
+    const said = [];
+    if (dismissed.length === 0 && left.length === 0) said.push('It superseded no earlier review that could be dismissed.');
+    if (dismissed.length > 0) said.push(`The review(s) it supersedes that were dismissed: ${ids(dismissed)}.`);
+    if (left.length > 0) said.push(`Reconciliation stopped early, so superseded review(s) ${ids(left)} were left standing.`);
+    if (unplaced.length > 0) said.push(`Review(s) ${ids(unplaced)} request changes with no valid commit and were left standing.`);
+    said.push(coveringId === null
+      ? 'The last look did not find it covering the pull request (the pull request moved, or the review no longer stands), so no review id is reported.'
+      : `The last look found it covering the pull request, so ${coveringId} is the review id reported.`);
+    return `${said.join(' ')} `;
   };
   /** The last look: `id` when that review still covers the pull request as it is now, else null (and why is logged). */
   const confirmed = async id => {
@@ -2248,10 +2276,12 @@ export async function publishReview({ env = process.env, api, result, log = mess
     const was = `Review ${id} ${postedNow ? 'was posted' : 'was found already posted, and reused,'} on PR #${context.pr}.`;
     /** @type {number | null} */
     let reviewId = null;
+    /** @type {{ dismissed: number[], left: number[], unplaced: number[] } | null} */
+    let reconciled = null;
     /** @type {unknown} */
     let failed = null;
     try {
-      await reconcile(id);
+      reconciled = await reconcile(id);
       reviewId = await confirmed(id);
     } catch (failure) {
       failed = failure;
@@ -2271,8 +2301,9 @@ export async function publishReview({ env = process.env, api, result, log = mess
         `so no review id is reported: ${reason(failed)}${unwritten ? ` ${unwritten}` : ''}`),
       { stage: 'github', published: id, status: /** @type {ReviewFailure} */ (failed)?.status, cause: failed });
     }
-    const done = `${was} The reviews it supersedes were dismissed and it was confirmed. `;
-    const written = finish(facts(reviewId), done);
+    const done = `${was} ${account(/** @type {NonNullable<typeof reconciled>} */ (reconciled), reviewId)}`;
+    // Both files can fail. The outputs' failure is the one raised, and the summary's is added to it.
+    const written = finish(facts(reviewId), { before: done, after: unwritten ? ` ${unwritten}` : '', published: id });
     if (summaryFailed) throw Object.assign(new Error(`${done}${unwritten}`), { stage: 'summary', published: id, cause: summaryFailed });
     return written;
   };
