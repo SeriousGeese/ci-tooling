@@ -63,7 +63,9 @@ test('the review body carries the marker first, the run link last, and the optio
 test('reviewer text cannot mention, link or escape the body; inline comments cite the blocking findings only', () => {
   const findings = normalizeFindings({ summary: 'see @example-user #12 https://x.y', fixes: [{ ...blocking, description: 'bad `code` *here*' }, minor] });
   const body = renderReviewBody({ hunkHash: HASH, headSha: HEAD, summary: 'see @example-user #12 https://x.y', findings, runUrl: 'u' });
-  assert.ok(!body.includes('@example-user') && !body.includes('#12 ') && !body.includes('https://x.y'));
+  assert.ok(!body.includes('@example-user') && !body.includes('#12 '));
+  // The scheme separator is split, so nothing in the reviewer's text autolinks.
+  assert.ok(!body.includes('://') && body.includes(':\u200b//'));
   assert.ok(body.includes('bad \\`code\\` \\*here\\*'));
   const comments = inlineComments(findings);
   assert.equal(comments.length, 1);
