@@ -71,6 +71,26 @@ describe('content', () => {
     'SeriousGeese/ci-tooling.git', at('t', 'example.com'), '8.8.8.8', 'projection, secret project',
   ])('allows %s', (text) => { expect(scan(text)).toEqual([]); });
 
+  // Assembled at run time so this file does not trip the rule itself.
+  const host = join('claude', '.ai');
+  it.each([
+    ['the session trailer', join('Claude-', 'Session: https://', host, '/code/session_01AbCdEf')],
+    ['the other session id prefix', join('https://', host, '/code/cse_Example123')],
+    ['a chat link', join('see https://', host, '/chat/0a1b2c3d-4e5f')],
+    ['a bare host', join('at ', host, '/code/session_01AbCdEf today')],
+    ['www and port 443', join('https://www.', host, ':443/code/session_01AbCdEf')],
+    ['mixed case inside Markdown', join('[run](HTTPS://', 'Claude.AI', '/Code/Session_01AbCdEf?x=1)')],
+  ])('finds a work-session link: %s', (_, text) => { expect(scan(text)).toEqual(['f:1: a work-session link']); });
+
+  it.each([
+    ['a share link', join('https://', host, '/share/0a1b2c3d')],
+    ['the product page', 'https://claude.com/claude-code'],
+    ['the documentation', 'https://docs.claude.com/en/docs'],
+    ['a look-alike host', join('https://example-', host, '/chat/demo')],
+    ['a subdomain', join('https://evil.', host, '/chat/demo')],
+    ['the host with no session route', join('https://', host, '/code')],
+  ])('allows %s', (_, text) => { expect(scan(text)).toEqual([]); });
+
   it('never prints what it matched', () => {
     expect(scan(at('someone', 'mail.test')).join()).not.toContain('someone');
   });
@@ -93,5 +113,32 @@ describe('a commit range', () => {
     const found = checkRange(config, `${base}..HEAD`, dir);
     expect(found).toHaveLength(3);
     expect(found.join('\n')).toMatch(/message.*a private name[\s\S]*private network address[\s\S]*extra\.txt: not in/);
+  });
+
+  it('finds a work-session link in a commit message trailer, naming the commit', () => {
+    const { dir, git, write } = repo();
+    write('a.txt', 'one\n'); git('add', '-A'); git('commit', '-qm', 'first');
+    const base = git('rev-parse', 'HEAD').trim();
+    write('a.txt', 'two\n'); git('add', '-A');
+    const trailers = join('Co-Authored-By: Bot <', at('noreply', 'anthropic.com'), '>\nClaude-', 'Session: https://claude', '.ai/code/session_01AbCdEf');
+    git('commit', '-q', '-m', 'change a', '-m', trailers);
+    const sha = git('rev-parse', '--short', 'HEAD').trim();
+    expect(checkTree(config, dir)).toEqual([]);
+    const found = checkRange(config, `${base}..HEAD`, dir);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toContain(sha);
+    expect(found[0]).toMatch(/message:\d+: a work-session link$/);
+  });
+
+  it('reads the message of a merge commit, even when every other commit is clean', () => {
+    const { dir, git, write } = repo();
+    write('a.txt', 'one\n'); git('add', '-A'); git('commit', '-qm', 'first');
+    const base = git('rev-parse', 'HEAD').trim();
+    git('checkout', '-qb', 'side'); write('a.txt', 'two\n'); git('add', '-A'); git('commit', '-qm', 'side change');
+    git('checkout', '-q', '-'); write('b.txt', 'x\n'); git('add', '-A'); git('commit', '-qm', 'main change');
+    git('merge', '-q', '--no-ff', 'side', '-m', 'merge side', '-m', join('Claude-', 'Session: https://claude', '.ai/code/session_01AbCdEf'));
+    const merge = git('rev-parse', '--short=12', 'HEAD').trim();
+    const found = checkRange({ ...config, paths: ['a.txt', 'b.txt'] }, `${base}..HEAD`, dir);
+    expect(found).toEqual([`commit ${merge} message:3: a work-session link`]);
   });
 });
