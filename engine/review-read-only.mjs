@@ -1702,7 +1702,8 @@ function composeBody({ hunkHash: hash, headSha, baseSha, summary, findings = [],
         (inline ? `Each of the ${blocking.length} is also an inline comment on the changed lines, with its full text.`
           : 'This review has no inline comments, so what is not listed here is not in this review.'));
     }
-    head.push('- Text left out here is kept nowhere else, unless the workflow itself stores the result of the review job.', '');
+    head.push(`- Text that is in neither this body nor ${inline ? 'an inline comment' : 'an inline comment (this review has none)'} is kept nowhere else, ` +
+      'unless the workflow itself stores the result of the review job.', '');
   }
   head.push(`[Review run](${runUrl})`);
   return head.join('\n');
@@ -2222,12 +2223,30 @@ export async function publishReview({ env = process.env, api, result, log = mess
     log(`::notice title=No covering review::Review ${id} no longer stands for this head, base and hunks (it was dismissed or replaced), so no review is reported as covering it.`);
     return null;
   };
+  /**
+   * The steps that follow a review that is already on the pull request: the dismissals and the
+   * last look. A failure here is not a failure to post, and must not read as one: the error says
+   * the review is there and which later step failed, and carries `published` for the step's title.
+   * @template T @param {number} id @param {boolean} postedNow @param {() => Promise<T>} steps
+   */
+  const afterPublication = async (id, postedNow, steps) => {
+    try {
+      return await steps();
+    } catch (failure) {
+      const why = String(/** @type {Error} */ (failure)?.message ?? failure);
+      throw Object.assign(new Error(`Review ${id} ${postedNow ? 'was posted' : 'was already posted'} on PR #${context.pr} and is not withdrawn, but a later step ` +
+        `failed: dismissing the reviews it supersedes, or confirming that it still stands. No review id is reported. ${why}`),
+      { published: id, status: /** @type {ReviewFailure} */ (failure)?.status, cause: failure });
+    }
+  };
   if (standing) {
     // This snapshot's review is already there. Posting again would double it; stopping here would
     // leave the blocks it superseded standing if the run that posted it failed before dismissing them.
     log(`Nothing posted: the newest review on PR #${context.pr} (review ${standing.id}) already read hunks ${doc.hunkHash} of this head, against this base.`);
-    await reconcile(standing.id);
-    return nothing(await confirmed(standing.id));
+    return afterPublication(standing.id, false, async () => {
+      await reconcile(standing.id);
+      return nothing(await confirmed(standing.id));
+    });
   }
   if (doc.action === 'none') {
     log('Nothing to post: the review was skipped, and the review it was skipped for no longer stands.');
@@ -2262,11 +2281,14 @@ export async function publishReview({ env = process.env, api, result, log = mess
   }
   if (posted === null) return nothing();
   assert(Number.isSafeInteger(posted?.id), 'GitHub did not return the posted review');
-  // The new review stands; now, and only now, the stale blocks go.
-  await reconcile(posted.id);
-  log(`Posted ${event} review ${posted.id} on PR #${context.pr} head ${doc.headSha}: ${doc.outcome}.`);
+  const id = posted.id;
+  log(`Posted ${event} review ${id} on PR #${context.pr} head ${doc.headSha}: ${doc.outcome}.`);
   if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `${body}\n`, { flag: 'a' });
-  return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(posted.id) });
+  return afterPublication(id, true, async () => {
+    // The new review stands; now, and only now, the stale blocks go.
+    await reconcile(id);
+    return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(id) });
+  });
 }
 
 /**
@@ -2394,7 +2416,9 @@ export async function postJob({ env = process.env, publish = publishReview, log 
     await publish({ env, result: readResultInput(env) });
     return 0;
   } catch (error) {
-    log(`::error title=PR review not posted::${String(/** @type {Error} */ (error)?.message ?? error).replace(/[\r\n]+/g, ' ').slice(0, 1500)}`);
+    // A failure after the review was posted is a failure to finish or confirm, and is titled so.
+    const title = /** @type {{ published?: number }} */ (error)?.published ? 'PR review posted, publication not confirmed' : 'PR review not posted';
+    log(`::error title=${title}::${String(/** @type {Error} */ (error)?.message ?? error).replace(/[\r\n]+/g, ' ').slice(0, 1500)}`);
     return 1;
   }
 }

@@ -437,16 +437,37 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
       gate: [
         'A gate that requires the review must not pass merely because no review blocks.',
         'A pull request that was never reviewed has no blocking review either, and neither has one whose base changed after it was reviewed.',
+        'This action ships no gate; the gate is yours.',
         '1. the `review-post` job succeeded: not failed, and not skipped;',
-        '2. its `review-id` output is not empty;',
-        '3. no review by this reviewer stands in `CHANGES_REQUESTED`.',
-        'a review by this reviewer stood for the pull request\'s current head, base and reviewed hunks',
-        'It is empty for a draft, a closed pull request and a provider outage',
+        '2. its `review-id` output is not empty.',
+        // The two assertions are a fragment, and the text says they are not a gate.
+        '**The fragment alone is not a gate.**',
+        'both assertions hold while the pull request is blocked',
+        'They also keep holding after the review they name is dismissed.',
+        // The live checks, as requirements.
+        'require all three of these at the moment it decides',
+        '3. **The pull request is open, and its head and base are still the ones that were reviewed.**',
+        '4. **The review `review-id` names is the covering review.**',
+        'its author is the publisher\'s login',
+        'its state is `COMMENTED`',
+        'GitHub records it against the pull request\'s current head commit',
+        'its first line is the marker',
+        'the marker\'s `base=` field is the pull request\'s current base commit',
+        'the marker\'s `hunks=` digest is the `hunkHash` of the review job\'s `result`',
+        '5. **No review by that login stands in `CHANGES_REQUESTED` with the marker as its first line.**',
+        'Read the pull request\'s reviews to the last page',
+        // What the output is evidence of, and how a decision ages.
+        '`review-id` is evidence, not a guarantee.',
+        'the post job\'s last two reads, one of the pull request and then one of the review',
         'A green run with an empty `review-id` is not a review.',
-        // The gate reads the covering review again.
-        'read the review `review-id` names once more and require that it is still standing',
-        'recorded by GitHub against the current head commit',
-        'the current base commit in the marker\'s `base=` field',
+        'What it records is what those two reads saw.',
+        'The gate\'s decision ages too.',
+        'requiring branches to be up to date before merging',
+        // Dismissing a permanent refusal does not satisfy a required review.
+        'Dismissing it clears that block. It does not satisfy this gate',
+        'a re-run on the same snapshot posts the same refusal again',
+        'a refused pull request needs a change that can be reviewed',
+        'The alternative is a rule of your own, written into your gate',
       ],
     };
     for (const [point, claims] of Object.entries(points)) for (const claim of claims) expect(model, `${point}: ${claim}`).toContain(claim);
@@ -456,15 +477,26 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     expect(driver).toContain("export const NO_POST_REASONS = Object.freeze(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);");
     for (const reason of ['not-open', 'draft', 'already-reviewed', 'provider-unavailable']) expect(model, reason).toContain(`\`${reason}\``);
     // The gate's job in the section reads the post job's result and its review id, and nothing weaker.
-    const gate = section.slice(at).match(/```yaml\n( {2}review-gate:\n[\s\S]*?)```/)?.[1] ?? '';
-    expect(gate).toContain('needs: [review-post]');
-    expect(gate).toContain('if: always()');
-    expect(gate).toContain('POST_RESULT: $' + '{{ needs.review-post.result }}');
-    expect(gate).toContain('REVIEW_ID: $' + '{{ needs.review-post.outputs.review-id }}');
-    expect(gate).toContain('[ "$POST_RESULT" = "success" ] && [ -n "$REVIEW_ID" ]');
-    expect(gate).not.toMatch(/verdict/);
+    // The two assertions are shown as a fragment of a step, never as a job that can pass by itself.
+    const raw = section.slice(at, section.indexOf('\n### ', at + 1));
+    const blocks = [...raw.matchAll(/```yaml\n([\s\S]*?)```/g)].map((match) => match[1]);
+    expect(blocks).toHaveLength(1);
+    const [fragment] = blocks;
+    expect(fragment.split('\n')[0]).toBe('        # A fragment for a step inside your own gate job. It is not a gate.');
+    expect(fragment).toContain('POST_RESULT: $' + '{{ needs.review-post.result }}');
+    expect(fragment).toContain('REVIEW_ID: $' + '{{ needs.review-post.outputs.review-id }}');
+    expect(fragment).toContain('[ "$POST_RESULT" = "success" ] || exit 1\n');
+    expect(fragment).toContain('[ -n "$REVIEW_ID" ] || exit 1\n');
+    // It does not end on the assertions: its last lines say what is still owed.
+    expect(fragment.trimEnd().split('\n').slice(-2).join(' ').replace(/\s+#? ?/g, ' ').trim())
+      .toBe('...then the three live checks below. Without them this passes while a request for changes stands.');
+    // No job at all: no job key, no runner, no steps list, nothing named a gate job.
+    expect(fragment).not.toMatch(/^ {2}[\w-]+:\s*$/m);
+    expect(fragment).not.toMatch(/runs-on:|steps:|needs:|permissions:|if: always/);
+    expect(section).not.toMatch(/^\s*review-gate:/m);
+    expect(fragment).not.toMatch(/verdict/);
     expect(driver).toMatch(/outcome=\(clean\|findings\|unreviewed\)\(\?: base=\(\[a-f0-9\]\{40\}\)\)\? -->/);
-    expect(driver).toContain('return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(posted.id) });');
+    expect(driver).toContain('return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(id) });');
     expect(driver).toContain('return nothing(await confirmed(standing.id));');
     expect(driver).toContain('`Reviewed head: ${headSha}`');
     expect(read('engine', 'review-outcome.mjs')).toContain("return { exitCode: 1, annotation: 'error', verdict: 'error', provider: '' };");
@@ -484,9 +516,14 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     expect(post).toMatch(/^ {6}- id: post\n {8}uses: SeriousGeese\/ci-tooling\/actions\/pr-review-read-only@/m);
     expect(yml).toContain('value: $' + '{{ steps.post.outputs.review_id }}');
     const described = yml.slice(yml.indexOf('  review-id:'), yml.indexOf('runs:')).replace(/\s+/g, ' ');
-    expect(described).toContain('Not empty exactly when, at the end of the post half, a review by this reviewer stood for the pull request\'s current head, base and reviewed hunks');
+    expect(described).toContain('Not empty exactly when the post half\'s last two reads, one of the pull request and then one of the review, found a review by this reviewer standing for the head, base and reviewed hunks');
     expect(described).toContain('including for a draft, a closed pull request and a provider outage');
-    expect(flat).toContain('| `review-id` | post | Not empty exactly when, at the end of the post half, a review by this reviewer stood for the current head, base and reviewed hunks');
+    expect(described).toContain('It records what those reads saw, not what is true later: a gate checks again when it decides.');
+    expect(flat).toContain('| `review-id` | post | Not empty exactly when the post half\'s last two reads found a review by this reviewer standing for the head, base and reviewed hunks');
+    expect(flat).toContain('It records what those reads saw; a gate checks again when it decides.');
+    // The order the text names is the order of the code: the pull request, then the review.
+    expect(driver).toMatch(/const confirmed = async id => \{\n {4}const now = await moved\(\);[\s\S]{0,400}?if \(await covering\(id\)\) return id;/);
+    expect(driver).toContain('let cut = { clip: 300, summary: 2000 };');
   });
 
   it('says what a read followed by a write leaves open, what is reused, and what a shortened review holds', () => {
@@ -505,8 +542,12 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
       // Dismissal needs a full commit id.
       'a block with none, or a malformed one, cannot be shown to be superseded, so it is left standing and a notice names it',
       // A shortened review.
-      'It then says how many findings of each kind it holds and how many it left out.',
-      'The run keeps no fuller copy than the review.',
+      'each rationale and each action is clipped to 300 characters (code points), with an ellipsis',
+      'The body says how many findings of each kind it holds and how many it left out.',
+      'the body-only review that follows a refusal has the clipped text alone',
+      'Text that is in neither the body nor an inline comment is kept nowhere else.',
+      // A refusal dismissed by hand, pointed at from the top of the section.
+      'Dismissing it removes the block and nothing more: see "Dismissing a refusal by hand"',
       // The aggregate cap.
       'That cap is a limit of its own and applies on both sides: the review job refuses to write a larger document, and the post job refuses to read one.',
       'It can be reached before any single field exceeds its own limit',

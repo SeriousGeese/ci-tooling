@@ -132,10 +132,12 @@ outputs:
     value: ${{ steps.post.outputs.skipped }}
   review-id:
     description: >-
-      Not empty exactly when, at the end of the post half, a review by this
-      reviewer stood for the pull request's current head, base and reviewed
-      hunks: the one it posted, or one already there. Empty otherwise,
-      including for a draft, a closed pull request and a provider outage.
+      Not empty exactly when the post half's last two reads, one of the pull
+      request and then one of the review, found a review by this reviewer
+      standing for the head, base and reviewed hunks: the one it posted, or
+      one already there. Empty otherwise, including for a draft, a closed
+      pull request and a provider outage. It records what those reads saw,
+      not what is true later: a gate checks again when it decides.
     value: ${{ steps.post.outputs.review_id }}
 runs:
   using: composite

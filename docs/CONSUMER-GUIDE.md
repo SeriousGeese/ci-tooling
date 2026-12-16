@@ -343,7 +343,9 @@ of two things, and nothing else:
   corruption, cross-tenant data exposure, or a crash on a common path. Also
   when the pull request cannot be machine-reviewed at all (too large, a binary
   file type the base branch does not track): a maintainer then reviews by hand
-  and dismisses the review with a reason.
+  and dismisses the review with a reason. Dismissing it removes the block and
+  nothing more: see "Dismissing a refusal by hand" before you rely on that
+  where the review is required.
 
 Whether a finding blocks is derived from its severity alone, never taken from
 the model. A re-review dismisses the reviewer's own REQUEST_CHANGES on an
@@ -526,44 +528,80 @@ not stop a subverted review half from choosing to skip.
 **What a gate must check.** A gate that requires the review must not pass
 merely because no review blocks. A pull request that was never reviewed has no
 blocking review either, and neither has one whose base changed after it was
-reviewed. A required review passes only when all three hold for the run of the
-current head:
+reviewed. This action ships no gate; the gate is yours. A required review passes only
+when all of the following hold, for the run of the current head.
+
+Two of them are the run's own results:
 
 1. the `review-post` job succeeded: not failed, and not skipped;
-2. its `review-id` output is not empty;
-3. no review by this reviewer stands in `CHANGES_REQUESTED`.
+2. its `review-id` output is not empty.
 
-`review-id` is not empty exactly when, at the end of the post job, a review by
-this reviewer stood for the pull request's current head, base and reviewed
-hunks: the one it posted, or one already there that it reused. It is empty for
-a draft, a closed pull request and a provider outage, when the pull request
-moved during the run, and when the covering review was dismissed during the
-run. A green run with an empty `review-id` is not a review.
-
-The first two conditions are job results and outputs:
+In a step of your gate they are two assertions:
 
 ```yaml
-  review-gate:
-    needs: [review-post]
-    if: always()
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - env:
+        # A fragment for a step inside your own gate job. It is not a gate.
+        env:
           POST_RESULT: ${{ needs.review-post.result }}
           REVIEW_ID: ${{ needs.review-post.outputs.review-id }}
         run: |
-          [ "$POST_RESULT" = "success" ] && [ -n "$REVIEW_ID" ]
+          [ "$POST_RESULT" = "success" ] || exit 1
+          [ -n "$REVIEW_ID" ] || exit 1
+          # ...then the three live checks below. Without them this passes
+          # while a request for changes stands.
 ```
 
-The third needs the pull request's reviews. While it reads them, the gate
-should also read the review `review-id` names once more and require that it is
-still standing: from the reviewer's login, in the state `COMMENTED`, recorded
-by GitHub against the current head commit, with the marker as its first line
-and the current base commit in the marker's `base=` field. That closes the
-time between the post job's last read and the gate's decision, in which a push
-or a dismissal can land. The outputs themselves are only as trustworthy as the
-workflow that produced them (see "What you may trust from its outputs").
+**The fragment alone is not a gate.** A review that requests changes is posted
+by a post job that succeeds and reports its `review-id`, so both assertions
+hold while the pull request is blocked. They also keep holding after the
+review they name is dismissed. The same step must go on to read GitHub, with a
+token that can read pull requests, and require all three of these at the
+moment it decides:
+
+3. **The pull request is open, and its head and base are still the ones that
+   were reviewed.** Read the pull request; compare its head and base commits
+   with the review in the next check.
+4. **The review `review-id` names is the covering review.** Read that one
+   review and require every part: its author is the publisher's login (the
+   one in `reviewer-logins`, or the workflow's own); its state is `COMMENTED`;
+   GitHub records it against the pull request's current head commit; its
+   first line is the marker; the marker's `base=` field is the pull request's
+   current base commit; and the marker's `hunks=` digest is the `hunkHash`
+   of the review job's `result`.
+5. **No review by that login stands in `CHANGES_REQUESTED` with the marker as
+   its first line.** Read the pull request's reviews to the last page: a
+   pull request can have more reviews than one page holds, and a block on a
+   page that was not read is still a block.
+
+`review-id` is evidence, not a guarantee. It is not empty exactly when the
+post job's last two reads, one of the pull request and then one of the review,
+found a review by this reviewer standing for the head, base and reviewed
+hunks: the one it posted, or one already there that it reused. It is empty for
+a draft, a closed pull request and a provider outage, when the pull request
+was seen to have moved during the run, and when the covering review was seen
+to be dismissed. A green run with an empty `review-id` is not a review. What
+it records is what those two reads saw. A base that advances between them, or
+a push or a dismissal after them, is not in it, which is why checks 3 to 5 are
+made again by the gate when it decides.
+
+The gate's decision ages too. If the base branch advances after the gate
+passed, the review is of the earlier base and no event of the pull request
+starts a new run. Whether that matters is set by your branch protection:
+requiring branches to be up to date before merging makes the pull request take
+the new base, which changes its head and starts a new review; without that
+setting a pull request can merge on a review of an older base.
+
+**Dismissing a refusal by hand.** When the pull request cannot be
+machine-reviewed (too large, a binary type the base does not track), the
+review is a REQUEST_CHANGES that a maintainer may dismiss after reviewing by
+hand. Dismissing it clears that block. It does not satisfy this gate: there is
+then no covering `COMMENTED` review, so check 4 fails, and a re-run on the
+same snapshot posts the same refusal again. Where the review is required, a
+refused pull request needs a change that can be reviewed, such as a split.
+The alternative is a rule of your own, written into your gate, for when a
+human review stands in for the machine's. This action does not provide one.
+
+The outputs themselves are only as trustworthy as the workflow that produced
+them (see "What you may trust from its outputs").
 
 ### Your own prompt
 
@@ -617,7 +655,7 @@ reviewer's instructions.
 | `provider-class` | review | With `refused`: `refused` (402), `quota` (429), `provider-error` (5xx), `timeout` or `malformed`. |
 | `outcome` | post | `clean`, `findings` or `unreviewed` when a review was posted; `skipped` when nothing was. |
 | `skipped` | post | `true` when nothing was posted. |
-| `review-id` | post | Not empty exactly when, at the end of the post half, a review by this reviewer stood for the current head, base and reviewed hunks: the one posted, or one already there. Empty for a draft, a closed pull request and an outage. See "What a gate must check". |
+| `review-id` | post | Not empty exactly when the post half's last two reads found a review by this reviewer standing for the head, base and reviewed hunks: the one posted, or one already there. Empty for a draft, a closed pull request and an outage. It records what those reads saw; a gate checks again when it decides. See "What a gate must check". |
 
 **When the provider is down.** By default an outage fails the `review` job. With
 `required: 'false'` an outage (out of credits, rate limited, a 5xx, a timeout,
@@ -662,12 +700,17 @@ records the base for that purpose. A review whose marker records no base, from
 a revision of this action before it did, is never reused: the pull request is
 reviewed once more.
 
-**A review too long for one body** is shortened by leaving out whole findings,
-never by cutting one. It then says how many findings of each kind it holds and
-how many it left out. Blocking findings keep at least their location and rule
-where that fits, and are inline comments as well unless GitHub refused those.
-The run keeps no fuller copy than the review. If you want one, store the
-review job's `result-file` as an artifact.
+**A review too long for one body** is shortened in two ways. The summary is
+cut short, and in the list of findings each rationale and each action is
+clipped to 300 characters (code points), with an ellipsis. Then whole findings
+are left out, never part of one: minor findings leave the list and then the JSON block, and blocking
+findings keep at least their location and rule where that fits. The body says
+how many findings of each kind it holds and how many it left out. Blocking
+findings are inline comments as well, with their full text, unless GitHub
+refused those; the body-only review that follows a refusal has the clipped
+text alone. Text that is in neither the body nor an inline comment is kept
+nowhere else. If you want it, store the review job's `result-file` as an
+artifact.
 
 ### What crosses between the jobs
 

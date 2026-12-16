@@ -1697,12 +1697,16 @@ describe('a shortened review says what it holds, and promises no copy that does 
       expect(body).toContain(`${has.json} of them are in the JSON block below; the other ${10 - has.json} are left out of this review.`);
       // No promise of a fuller copy in the run.
       expect(body).not.toMatch(/holds the full output|full output/);
-      expect(body).toContain('Text left out here is kept nowhere else, unless the workflow itself stores the result of the review job.');
+      expect(body).not.toContain('Text left out here is kept nowhere else');
       expect(body.split('\n').at(-1)).toMatch(/^\[Review run\]\(/);
     }
     // Only the review that HAS inline comments points at them.
     expect(stated(first.body).promise).toBe('Each of the 90 is also an inline comment on the changed lines, with its full text.');
     expect(stated(retry.body).promise).toBe('This review has no inline comments, so what is not listed here is not in this review.');
+    // "Kept nowhere else" is said of text in neither place, and each body says which places it has.
+    const closing = (body) => body.split('\n').find((line) => line.includes('is kept nowhere else'));
+    expect(closing(first.body)).toBe('- Text that is in neither this body nor an inline comment is kept nowhere else, unless the workflow itself stores the result of the review job.');
+    expect(closing(retry.body)).toBe('- Text that is in neither this body nor an inline comment (this review has none) is kept nowhere else, unless the workflow itself stores the result of the review job.');
     expect(retry.body).not.toContain('inline comment on the changed lines');
     // The stored review and the step summary are the body that was accepted.
     expect(gh.stored[0].body).toBe(retry.body);
@@ -1714,5 +1718,53 @@ describe('a shortened review says what it holds, and promises no copy that does 
     await publishTo(gh, resultDoc({ outcome: 'findings', findings: [blocking, minor] }));
     expect(gh.stored[0].body).not.toContain(BODY_SHORTENED);
     expect(stated(gh.stored[0].body)).toEqual({ minor: undefined, blocking: undefined, promise: undefined });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 4: a failure after the review is on the pull request is not reported as "not posted"
+
+describe('a failure after the post says the review was posted and what failed', () => {
+  const NOT_FOUND = () => Object.assign(new Error('GitHub GET repos/o/r/pulls/42/reviews/100: HTTP 404'), { status: 404 });
+  const step = async (gh, doc) => {
+    const lines = [];
+    const out = path.join(dir('after-post'), 'out');
+    const env = { ...ENV, GITHUB_OUTPUT: out, REVIEW_RESULT: JSON.stringify(doc) };
+    const code = await postJob({ env, publish: (options) => publishReview({ ...options, api: gh.api, log: () => {} }), log: (line) => lines.push(line) });
+    return { code, lines, output: existsSync(out) ? readFileSync(out, 'utf8') : '' };
+  };
+  const ONE = (id) => new RegExp(`/reviews/${id}$`);
+
+  it('a 404 on the confirmation read: red, no review id, and an annotation that does not say "not posted"', async () => {
+    const gh = github({ before: (call) => { if (call.method === 'GET' && ONE(100).test(call.endpoint)) throw NOT_FOUND(); } });
+    const { code, lines, output } = await step(gh, resultDoc());
+    expect(code).toBe(1);
+    expect(gh.stored.map((review) => review.id), 'the review is on the pull request').toEqual([100]);
+    expect(output).not.toMatch(/review_id=\d/);
+    expect(lines).toEqual(['::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42 and is not withdrawn, but a later step failed: ' +
+      'dismissing the reviews it supersedes, or confirming that it still stands. No review id is reported. GitHub GET repos/o/r/pulls/42/reviews/100: HTTP 404']);
+    expect(lines.join('\n')).not.toContain('PR review not posted');
+  });
+
+  it('the same during reconciliation, on the re-read and on a dismissal, and for a review that was already there', async () => {
+    const reread = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'GET' && ONE(100).test(call.endpoint)) throw NOT_FOUND(); } });
+    const first = await step(reread, resultDoc());
+    expect(first.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42 and is not withdrawn/);
+    expect(reread.stored.find((review) => review.id === 3).state, 'nothing was dismissed').toBe('CHANGES_REQUESTED');
+    const dismissal = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'PUT') throw Object.assign(new Error('GitHub PUT: HTTP 502'), { status: 502 }); } });
+    const second = await step(dismissal, resultDoc());
+    expect(second.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 100 was posted .* GitHub PUT: HTTP 502$/);
+    const reused = github({ reviews: [block(3, OLD), covers(7)], before: (call) => { if (call.method === 'GET' && ONE(7).test(call.endpoint)) throw NOT_FOUND(); } });
+    const third = await step(reused, noPost('already-reviewed'));
+    expect(third.code).toBe(1);
+    expect(third.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 7 was already posted on PR #42 and is not withdrawn/);
+  });
+
+  it('a failure before or at the post is still "not posted", and the error keeps its status', async () => {
+    const refused = github({ before: (call) => { if (call.method === 'POST') throw Object.assign(new Error('GitHub POST: HTTP 403'), { status: 403 }); } });
+    expect((await step(refused, resultDoc())).lines).toEqual(['::error title=PR review not posted::GitHub POST: HTTP 403']);
+    const gh = github({ before: (call) => { if (call.method === 'GET' && ONE(100).test(call.endpoint)) throw NOT_FOUND(); } });
+    const failure = await publishTo(gh, resultDoc()).then(() => null, (caught) => caught);
+    expect([failure.published, failure.status]).toEqual([100, 404]);
   });
 });
