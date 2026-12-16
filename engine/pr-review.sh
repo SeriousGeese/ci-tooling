@@ -24,7 +24,8 @@ GH_CLI="${GH_CLI:-gh}"
 # ── Configuration ──────────────────────────────────────────────────────────
 : "${PR_NUMBER:?}" "${PR_HEAD_REF:?}" "${PR_BASE_REF:?}" "${PR_AUTHOR:?}"
 : "${REPO:?}" "${WORK_DIR:?}"
-: "${GH_TOKEN:?}"
+# Library mode (review_llm only) calls the model and never GitHub, so it needs no token.
+[ "${PR_REVIEW_LIBRARY_MODE:-0}" = "1" ] || : "${GH_TOKEN:?}"
 
 # LLM chain: OpenRouter primary (paid) → cross-provider advisory tier (opt-in,
 # below) → OpenRouter free fallback. The former

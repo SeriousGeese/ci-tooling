@@ -6,6 +6,7 @@ Shared GitHub Actions and the pull request review engine used by SeriousGeese re
 |---|---|
 | `actions/resolve-gh` | finds a working `gh` on the runner |
 | `actions/pr-review` | runs the review engine on a pull request |
+| `actions/pr-review-read-only` | reviews a pull request and posts a native review; it cannot patch, push or merge |
 | `actions/ci-gate` | one required check that summarizes a workflow's jobs |
 | `actions/engine` | tells a workflow where the engine directory is, for a caller that runs engine files itself |
 | `engine/` | the engine the actions run |
