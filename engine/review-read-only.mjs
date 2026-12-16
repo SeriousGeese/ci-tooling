@@ -2234,8 +2234,11 @@ export async function publishReview({ env = process.env, api, result, log = mess
     return tally();
   };
   /**
-   * What reconciliation and the last look did, as sentences for a diagnostic. Only what happened:
-   * nothing is said to be dismissed that was not, and no confirmation is claimed without one.
+   * What reconciliation and the final check did, as sentences for a diagnostic. Only what this run
+   * established: which dismissals it made and which it skipped (not what stands now, which a
+   * maintainer can change at any moment), and whether the final check confirmed a covering review.
+   * Why it did not is in the notice `confirmed` logs; what the outputs hold is not said here,
+   * because writing them may be what failed.
    * @param {{ dismissed: number[], left: number[], unplaced: number[] }} done @param {number | null} coveringId
    */
   const account = ({ dismissed, left, unplaced }, coveringId) => {
@@ -2243,11 +2246,11 @@ export async function publishReview({ env = process.env, api, result, log = mess
     const said = [];
     if (dismissed.length === 0 && left.length === 0) said.push('It superseded no earlier review that could be dismissed.');
     if (dismissed.length > 0) said.push(`The review(s) it supersedes that were dismissed: ${ids(dismissed)}.`);
-    if (left.length > 0) said.push(`Reconciliation stopped early, so superseded review(s) ${ids(left)} were left standing.`);
-    if (unplaced.length > 0) said.push(`Review(s) ${ids(unplaced)} request changes with no valid commit and were left standing.`);
+    if (left.length > 0) said.push(`Reconciliation stopped early: this run skipped dismissal of reviews ${ids(left)}.`);
+    if (unplaced.length > 0) said.push(`This run skipped dismissal of reviews ${ids(unplaced)}, which request changes with no valid commit.`);
     said.push(coveringId === null
-      ? 'The last look did not find it covering the pull request (the pull request moved, or the review no longer stands), so no review id is reported.'
-      : `The last look found it covering the pull request, so ${coveringId} is the review id reported.`);
+      ? 'The final check did not confirm a covering review.'
+      : `The final check confirmed review ${coveringId} as covering the pull request.`);
     return `${said.join(' ')} `;
   };
   /** The last look: `id` when that review still covers the pull request as it is now, else null (and why is logged). */
