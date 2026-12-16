@@ -12,7 +12,7 @@ pre-push hook (`pnpm install` enables it). It fails on:
 | Finding | Rule |
 |---|---|
 | A path nobody listed | every tracked file must match `paths` in `public-surface.json` |
-| Internal-looking text | email addresses, personal home paths, private addresses and hosts, tracker IDs, repositories not listed as public, private names |
+| Internal-looking text | email addresses, personal home paths, private addresses and hosts, tracker IDs, links to private AI work sessions (such as a coding agent's session trailer), repositories not listed as public, private names |
 
 It reads tracked files, every commit of the pull request (message and added lines, even if a
 later commit removes them), and the pull request's title and description (except Dependabot's,
