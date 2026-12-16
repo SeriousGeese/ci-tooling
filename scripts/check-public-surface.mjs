@@ -33,9 +33,10 @@ const SHAPES = [
   ['a private network address', /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b/g, () => false],
   ['an internal host name', /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:ts\.net|lan|internal|home\.arpa)\b/gi, () => false],
   ['a tracker ID', /\b[A-Za-z]{2,8}-(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)[a-z0-9]{5}\b/g, () => false],
-  // A link to a private AI work session, such as the session trailer a coding agent adds to its
-  // commits by default. Only its owner can open it, and its address names that session.
-  ['a work-session link', /\bclaude\.ai\/(?:code\/session_|chat\/)[A-Za-z0-9_-]+/gi, () => false],
+  // A link to an AI work session, such as the session trailer a coding agent adds to its commits
+  // by default: the address identifies a work session. Share links are a deliberate act and are
+  // not matched. The host must be exactly that host (optionally `www.` and port 443).
+  ['a work-session link', /(?<![\w.-])(?:www\.)?claude\.ai(?::443)?\/(?:code\/(?:session_|cse_)|chat\/)[A-Za-z0-9_-]+/gi, () => false],
 ];
 
 /** Findings for one piece of text. A line carrying `public-ok: <reason>` is acknowledged. */
@@ -83,9 +84,13 @@ export function checkTree(config, root) {
 /** Text a merge would publish even if the final tree is clean: each commit's message, paths and added lines. */
 export function checkRange(config, range, root) {
   const found = [];
+  // Every commit's message, merges included: a merge can carry text no other commit has.
+  for (const sha of git('-C', root, 'rev-list', range).split('\n').filter(Boolean)) {
+    found.push(...scanText(git('-C', root, 'show', '-s', '--format=%B', sha), { where: `commit ${sha.slice(0, 12)} message`, ...config }));
+  }
+  // Paths and added lines of the non-merge commits only, as before.
   for (const sha of git('-C', root, 'rev-list', '--no-merges', range).split('\n').filter(Boolean)) {
     const at = sha.slice(0, 12);
-    found.push(...scanText(git('-C', root, 'show', '-s', '--format=%B', sha), { where: `commit ${at} message`, ...config }));
     const files = git('-C', root, 'diff-tree', '--no-commit-id', '--root', '-r', '-z', '--name-only', '--diff-filter=d', sha).split('\0').filter(Boolean);
     for (const file of files) {
       if (!config.paths.some((p) => matchesPath(p, file))) { found.push(`commit ${at}: ${file}: not in public-surface.json`); continue; }
