@@ -9,7 +9,7 @@ import {
   BODY_LIMIT, BODY_SHORTENED, BOT_LOGINS, DEFAULT_PROMPT_FILE, FINDINGS_SCHEMA, MAX_PROMPT_BYTES, NO_POST_REASONS, MAX_RESULT_BYTES, MAX_RESULT_OUTPUT_BYTES, NO_RETRY,
   RESULT_SCHEMA, baseAssetExtensions, finishJob, generatedRules, githubApi, hunkHash, inlineComments, markerReviews, mergePartAnswers, normalizeFindings,
   nothingToPost, paidTier, parseMarker, parseResult, postJob, previousFindings, produceReview, promptFile, publishReview, readResultInput,
-  renderReviewBody, reviewMarker, reviewSnapshot, reviewerLogins, runReview, staleRequests, writeResult,
+  renderReviewBody, reviewMarker, reviewSnapshot, reviewerLogins, runReview, shouldSkip, staleRequests, unplacedRequests, writeResult,
 } from '../../engine/review-read-only.mjs';
 
 /**
@@ -59,7 +59,7 @@ const refusalDoc = (over = {}) => resultDoc({ outcome: 'unreviewed', error: `Rev
   findings: undefined, reducedModes: undefined, model: undefined, ...over });
 
 /** A stand-in for the GitHub API that records every call and keeps the reviews it is sent. */
-function github({ reviews = [], head = HEAD, draft = false, state = 'open', refuseInline = false, before = () => {} } = {}) {
+function github({ reviews = [], head = HEAD, draft = false, state = 'open', refuseInline = false, before = () => {}, poster = BOT } = {}) {
   const calls = [];
   const live = { head, base: BASE, draft, state };
   const stored = [...reviews];
@@ -75,9 +75,15 @@ function github({ reviews = [], head = HEAD, draft = false, state = 'open', refu
     if (endpoint.startsWith('repos/o/r/pulls/42/reviews?') && method === 'GET') return stored;
     if (endpoint === 'repos/o/r/pulls/42/reviews' && method === 'POST') {
       if (refuseInline && body.comments.length > 0) throw Object.assign(new Error('HTTP 422'), { status: 422 });
-      const review = { id: nextId++, state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', user: BOT, body: body.body, commit_id: body.commit_id };
+      const review = { id: nextId++, state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', user: poster, body: body.body, commit_id: body.commit_id };
       stored.push(review);
       return { id: review.id };
+    }
+    const one = /^repos\/o\/r\/pulls\/42\/reviews\/(\d+)$/.exec(endpoint);
+    if (one && method === 'GET') {
+      const found = stored.find((review) => review.id === Number(one[1]));
+      if (!found) throw Object.assign(new Error('GitHub GET: HTTP 404'), { status: 404 });
+      return found;
     }
     const dismissed = /^repos\/o\/r\/pulls\/42\/reviews\/(\d+)\/dismissals$/.exec(endpoint);
     if (dismissed && method === 'PUT') {
@@ -155,7 +161,7 @@ describe('the review half only reads GitHub', () => {
       expect(doc).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', reason, headSha: HEAD, baseSha: BASE });
       expect(gh.calls).toHaveLength(1);
     }
-    const prior = { id: 3, state: 'COMMENTED', user: BOT, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) };
+    const prior = { id: 3, state: 'COMMENTED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) };
     const same = github({ reviews: [prior] });
     expect(await produceReview({ env: ENV, api: same.api, review: answered(), log: () => {} }))
       .toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', reason: 'already-reviewed', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
@@ -454,7 +460,7 @@ describe('the post half publishes one validated document, and nothing else', () 
     const [post] = clean.writes();
     expect([post.method, post.endpoint]).toEqual(['POST', 'repos/o/r/pulls/42/reviews']);
     expect(post.body).toMatchObject({ commit_id: HEAD, event: 'COMMENT', comments: [] });
-    expect(parseMarker(post.body.body)).toEqual({ hunkHash: HASH, outcome: 'clean' });
+    expect(parseMarker(post.body.body)).toEqual({ hunkHash: HASH, outcome: 'clean', baseSha: BASE });
     // The run link is the post job's own run, never a field of the document.
     expect(post.body.body.trimEnd().endsWith('[Review run](https://github.com/o/r/actions/runs/7/attempts/2)')).toBe(true);
 
@@ -468,7 +474,7 @@ describe('the post half publishes one validated document, and nothing else', () 
   it('can only ever send COMMENT or REQUEST_CHANGES, to the one pull request it was started for', async () => {
     const docs = [resultDoc(), resultDoc({ outcome: 'findings', findings: [blocking] }), resultDoc({ findings: [minor] }), refusalDoc()];
     for (const doc of docs) {
-      const stale = { id: 3, state: 'CHANGES_REQUESTED', user: BOT, body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
+      const stale = { id: 3, state: 'CHANGES_REQUESTED', user: BOT, commit_id: 'e'.repeat(40), body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
       const gh = github({ reviews: [stale] });
       await publish(gh, doc);
       for (const call of gh.calls) expect(call.endpoint.startsWith('repos/o/r/pulls/42')).toBe(true);
@@ -524,8 +530,8 @@ describe('the post half publishes one validated document, and nothing else', () 
     const gh = github();
     await publish(gh, resultDoc({ outcome: 'findings', summary: hostile, findings: [{ ...blocking, rationale: hostile, rule: 'x`*_<>' }] }));
     const { body, comments } = gh.writes()[0].body;
-    expect(body.split('\n')[0]).toBe(reviewMarker({ hunkHash: HASH, outcome: 'findings' }));
-    expect(parseMarker(body)).toEqual({ hunkHash: HASH, outcome: 'findings' });
+    expect(body.split('\n')[0]).toBe(reviewMarker({ hunkHash: HASH, outcome: 'findings', baseSha: BASE }));
+    expect(parseMarker(body)).toEqual({ hunkHash: HASH, outcome: 'findings', baseSha: BASE });
     for (const text of [body, comments[0].body]) {
       expect(text).not.toContain('@maintainer');
       expect(text).not.toContain('https://evil.example');
@@ -548,8 +554,8 @@ describe('the post half publishes one validated document, and nothing else', () 
     for (const bad of ['a b', 'x/y', '[bot]', Array.from({ length: 11 }, (_, i) => `u${i}`).join(',')]) {
       expect(() => reviewerLogins({ REVIEW_BOT_LOGINS: bad }), bad).toThrow(/reviewer-logins/);
     }
-    const mine = { id: 3, state: 'CHANGES_REQUESTED', user: { login: 'my-app[bot]' }, body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
-    const asApp = github({ reviews: [mine] });
+    const mine = { id: 3, state: 'CHANGES_REQUESTED', user: { login: 'my-app[bot]' }, commit_id: 'e'.repeat(40), body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
+    const asApp = github({ reviews: [mine], poster: { login: 'my-app[bot]' } });
     await publish(asApp, resultDoc(), { ...ENV, REVIEW_BOT_LOGINS: 'my-app[bot]' });
     expect(asApp.writes().map((call) => call.method)).toEqual(['POST', 'PUT']);
     // Without the input that review is somebody else's, and is left alone.
@@ -572,7 +578,7 @@ describe('the post half publishes one validated document, and nothing else', () 
 
 describe('the two halves agree: one job or two, the same review is posted', () => {
   it('review then post, through the serialised document, sends what the single run sends', async () => {
-    const stale = () => ({ id: 3, state: 'CHANGES_REQUESTED', user: BOT, body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) });
+    const stale = () => ({ id: 3, state: 'CHANGES_REQUESTED', user: BOT, commit_id: 'e'.repeat(40), body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) });
     const single = github({ reviews: [stale()] });
     const one = await runReview({ env: ENV, api: single.api, review: answered([fix(blocking), fix(minor)]), log: () => {} });
 
@@ -881,7 +887,8 @@ describe('the post half is bound to the base as well as the head, and rechecks b
   it('reads it again before EACH dismissal, and dismisses nothing more once it moved', async () => {
     // Moves right after the post: the review stands, no stale block is touched.
     const afterPost = github({ reviews: [block(3, OLD), block(4, OLD)], before: (call) => { if (call.method === 'POST') call.live.head = OTHER; } });
-    expect(await publishTo(afterPost, resultDoc())).toEqual({ outcome: 'clean', skipped: false, reviewId: 100 });
+    // The review was posted, and is not reported: at the end of the run it is not a review of the current head.
+    expect(await publishTo(afterPost, resultDoc())).toEqual({ outcome: 'clean', skipped: false, reviewId: null });
     expect(afterPost.writes().map((call) => call.method)).toEqual(['POST']);
     // Moves after the first dismissal: the second is not made.
     const afterFirst = github({ reviews: [block(3, OLD), block(4, OLD)], before: (call) => { if (call.method === 'PUT') call.live.base = OTHER; } });
@@ -902,8 +909,10 @@ describe('the post half is bound to the base as well as the head, and rechecks b
     expect(gh.stored.find((review) => review.id === 4).state).toBe('CHANGES_REQUESTED');
     const marked = markerReviews([block(3, OLD), block(4, HEAD), block(5, undefined)]);
     expect(marked.map((review) => review.commitId)).toEqual([OLD, HEAD, null]);
-    expect(staleRequests(marked, 9, HEAD).map((review) => review.id)).toEqual([3, 5]);
-    expect(staleRequests(marked, 3, HEAD).map((review) => review.id)).toEqual([5]);
+    // Review 5 has no commit id: nothing shows it is superseded, so it is not stale. It is left standing.
+    expect(staleRequests(marked, 9, HEAD).map((review) => review.id)).toEqual([3]);
+    expect(staleRequests(marked, 3, HEAD).map((review) => review.id)).toEqual([]);
+    expect(unplacedRequests(marked, 9).map((review) => review.id)).toEqual([5]);
   });
 });
 
@@ -962,11 +971,11 @@ describe('a run that failed between its post and its dismissals is finished by t
     expect(await publishTo(uncovered, skip)).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
     expect(uncovered.writes()).toEqual([]);
     // The covering review was dismissed since: the same.
-    const dismissed = github({ reviews: [block(3, OLD), { id: 7, state: 'DISMISSED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) }] });
+    const dismissed = github({ reviews: [block(3, OLD), { id: 7, state: 'DISMISSED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) }] });
     await publishTo(dismissed, skip);
     expect(dismissed.writes()).toEqual([]);
     // The pull request moved: the same.
-    const moved = github({ head: OTHER, reviews: [block(3, OLD), { id: 7, state: 'COMMENTED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) }] });
+    const moved = github({ head: OTHER, reviews: [block(3, OLD), { id: 7, state: 'COMMENTED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) }] });
     await publishTo(moved, skip);
     expect(moved.writes()).toEqual([]);
     // The snapshot is all three facts or none, and only a skip carries one.
@@ -1255,7 +1264,8 @@ describe('a review too large for one body is shortened by whole pieces', () => {
     expect(previousFindings(prior).map((entry) => entry.rule)).toEqual(block.findings.map((entry) => entry.rule));
     // The blocking finding is still listed, and the body says the minor ones are in the block.
     expect(body).toContain('- **blocking** src/a.ts:3');
-    expect(body).toContain('They are in the JSON block below only.');
+    const kept = block.findings.length;
+    expect(body).toContain(`${kept} of them are in the JSON block below; the other ${100 - kept} are left out of this review.`);
   });
 
   it('holds for text of four bytes a character, for findings of the largest size, and for a hundred blocking ones', () => {
@@ -1286,7 +1296,7 @@ describe('a review too large for one body is shortened by whole pieces', () => {
 describe('a document with nothing to post must say why, and for which head and base', () => {
   const parse = (doc) => parseResult(JSON.stringify(doc));
   const without = (doc, key) => Object.fromEntries(Object.entries(doc).filter(([name]) => name !== key));
-  const stands = (id, commit = HEAD) => ({ id, state: 'COMMENTED', user: BOT, commit_id: commit, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) });
+  const stands = (id, commit = HEAD) => ({ id, state: 'COMMENTED', user: BOT, commit_id: commit, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) });
 
   it('the reasons are exactly the ones the review half has', async () => {
     expect([...NO_POST_REASONS]).toEqual(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);
@@ -1387,5 +1397,322 @@ describe('a document with nothing to post must say why, and for which head and b
     const outage = () => Promise.reject(Object.assign(new Error('402'), { code: 'REVIEW_FAILED', providerOutcome: 'refused' }));
     await expect(finishJob({ env, run: outage, log: () => {}, emitResult: true })).rejects.toThrow(/names no head commit/);
     expect(existsSync(env.REVIEW_RESULT_OUT)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 3: what a dismissal, a reuse and a reported review id each need
+
+/** publishReview with its log lines kept. */
+async function published(gh, doc, env = ENV) {
+  const lines = [];
+  const result = await publishReview({ env, api: gh.api, result: JSON.stringify(doc), log: (line) => lines.push(line) });
+  return { result, lines };
+}
+/** A COMMENT of this reviewer that covers HEAD, BASE and HASH. */
+const covers = (id) => ({ id, state: 'COMMENTED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) });
+const standing = (gh) => gh.stored.filter((review) => review.state !== 'DISMISSED').map((review) => review.id);
+
+describe('a block is dismissed only when GitHub places it on a full commit that is not the head', () => {
+  it('a block with no commit id, or a malformed one, is left standing and named in the log', async () => {
+    const gh = github({ reviews: [block(3, OLD), block(5, undefined), block(6, 'abc123'), block(8, null)] });
+    const { result, lines } = await published(gh, resultDoc());
+    expect(result).toEqual({ outcome: 'clean', skipped: false, reviewId: 100 });
+    expect(gh.writes().map((call) => call.endpoint)).toEqual(['repos/o/r/pulls/42/reviews', 'repos/o/r/pulls/42/reviews/3/dismissals']);
+    expect(standing(gh)).toEqual([5, 6, 8, 100]);
+    const notice = lines.filter((line) => line.includes('Review left standing'));
+    expect(notice).toHaveLength(1);
+    expect(notice[0]).toMatch(/^::notice title=Review left standing::Review\(s\) 5, 6, 8 by this reviewer request changes/);
+    expect(notice[0]).toContain('were not dismissed');
+  });
+
+  it('says nothing when every block has a commit', async () => {
+    const { lines } = await published(github({ reviews: [block(3, OLD)] }), resultDoc());
+    expect(lines.some((line) => line.includes('Review left standing'))).toBe(false);
+  });
+});
+
+describe.skipIf(NO_GIT)('a paid answer is held to the shape of a review before any of its fixes is read', () => {
+  const corrected = { summary: 'Corrected.', fixes: [{ ...unlocated, anchor: 'export const a = 1;', line: 1 }] };
+
+  it('a findings list beside a fix that needs correcting refuses the review, and no correction is asked', () => {
+    let asked = 0;
+    // The whole scenario, from the model's first answer: an unexpected list beside one ordinary fix
+    // whose anchor is not in the file. A well-shaped correction would follow, if one were asked.
+    const provider = (options) => (++asked === 1 ? answerOf({ summary: 'Paid.', fixes: [unlocated], findings: [located] }, MODEL)
+      : answerOf(corrected, MODEL))(options);
+    expect(() => snapshot(prRepo({ change: CHANGE }), { provider }).run()).toThrow(/holds a list or object outside `summary` and `fixes`/);
+    expect(asked, 'the answer is refused as it arrives').toBe(1);
+  });
+
+  it('through the review half that answer is no document: the step is red, with no provider class', async () => {
+    let asked = 0;
+    const provider = (options) => (++asked === 1 ? answerOf({ summary: 'Paid.', fixes: [unlocated], findings: [located] }, MODEL)
+      : answerOf(corrected, MODEL))(options);
+    const repo = prRepo({ change: CHANGE });
+    const gh = github({ head: repo.headSha });
+    gh.live.base = repo.baseSha;
+    const review = (context, pr, env, options) => snapshot(repo, { provider }).run(options);
+    const failure = await produceReview({ env: ENV, api: gh.api, review, log: () => {} }).then((doc) => ({ doc }), (caught) => caught);
+    expect(failure.doc).toBeUndefined();
+    expect(failure.message).toMatch(/outside/);
+    expect(failure.providerOutcome ?? null).toBeNull();
+  });
+
+  it('the correction is held to it too', () => {
+    let asked = 0;
+    const provider = (options) => (++asked === 1 ? answerOf({ summary: 'Paid.', fixes: [unlocated] }, MODEL)
+      : answerOf({ ...corrected, findings: [located] }, MODEL))(options);
+    expect(() => snapshot(prRepo({ change: CHANGE }), { provider }).run()).toThrow(/outside/);
+    expect(asked).toBe(2);
+  });
+});
+
+describe('an answer from a tier that may not issue a verdict is an outage in one part or in several', () => {
+  const part = (response, model = MODEL) => ({ response, model });
+  const odd = { summary: 'Fallback.', fixes: [], findings: [located] };
+
+  it('the merged review is that tier\'s and holds nothing, whatever shape its answer had', () => {
+    for (const answers of [[part({ summary: 'One.', fixes: [located] }), part(odd, FALLBACK)], [part(odd, FALLBACK), part({ summary: 'Two.', fixes: [located] })],
+      [part({ summary: 'One.', fixes: [located] }), part({ summary: 'no fixes at all' }, FALLBACK)]]) {
+      const merged = mergePartAnswers(answers);
+      expect(merged.model).toEqual(FALLBACK);
+      expect(merged.response).toEqual({ summary: '', fixes: [] });
+    }
+    // The same answer from the paid tier is still refused for its shape.
+    expect(() => mergePartAnswers([part({ summary: 'One.', fixes: [] }), part(odd)])).toThrow(/outside/);
+  });
+
+  it('through the review half, one part and two parts end the same way: the paid tier\'s failure class', async () => {
+    const one = [part(odd, FALLBACK)];
+    const two = [part({ summary: 'One.', fixes: [] }), part(odd, FALLBACK)];
+    for (const answers of [one, two]) {
+      const review = async () => ({ ...mergePartAnswers(answers), reviewedFiles: [], hunkHash: HASH });
+      const failure = await produceReview({ env: ENV, api: github().api, review, log: () => {} }).then(() => null, (caught) => caught);
+      expect(failure?.code, String(answers.length)).toBe('REVIEW_FAILED');
+      expect(failure.providerOutcome, String(answers.length)).toBe('refused');
+      expect(failure.message).toMatch(/may not issue a verdict/);
+    }
+  });
+
+  it.skipIf(NO_GIT)('a real two-part review whose second part the fallback tier answered is an outage, not a shape error', async () => {
+    // Two files that cannot share one request.
+    const text = (name) => Array.from({ length: 5200 }, (_, index) => `export const ${name}${index} = '${'v'.repeat(24)}';`).join('\n') + '\n';
+    const repo = prRepo({ change: { 'src/one.ts': text('one'), 'src/two.ts': text('two') } });
+    let asked = 0;
+    const provider = (options) => (++asked === 1 ? answerOf({ summary: 'One.', fixes: [] }, MODEL) : answerOf(odd, FALLBACK))(options);
+    const gh = github({ head: repo.headSha });
+    gh.live.base = repo.baseSha;
+    const review = (context, pr, env, options) => snapshot(repo, { provider }).run(options);
+    const failure = await produceReview({ env: ENV, api: gh.api, review, log: () => {} }).then(() => null, (caught) => caught);
+    expect(asked, 'the review took two requests').toBe(2);
+    expect(failure?.code).toBe('REVIEW_FAILED');
+    expect(failure.providerOutcome).toBe('refused');
+  });
+});
+
+describe('reconciliation stops when the review it acts for no longer stands', () => {
+  it('a covering review dismissed after the first dismissal: the second is not made, and no review is reported', async () => {
+    const gh = github({ reviews: [block(3, OLD), block(4, OLD)], before: (call) => {
+      // A maintainer dismisses the new review while the run is dismissing the old ones.
+      if (call.method === 'PUT') gh.stored.find((review) => review.id === 100).state = 'DISMISSED';
+    } });
+    const { result, lines } = await published(gh, resultDoc({ outcome: 'findings', findings: [blocking] }));
+    expect(gh.writes().map((call) => call.method)).toEqual(['POST', 'PUT']);
+    expect(gh.stored.find((review) => review.id === 4).state).toBe('CHANGES_REQUESTED');
+    expect(result).toEqual({ outcome: 'findings', skipped: false, reviewId: null });
+    expect(lines.filter((line) => line.startsWith('::notice title=Reconciliation stopped::Review 100 no longer stands'))).toHaveLength(1);
+    expect(lines.join('\n')).toContain('Stale review 4 and any after it were left standing.');
+  });
+
+  it('a covering review dismissed before the first dismissal: nothing is dismissed', async () => {
+    const gh = github({ reviews: [block(3, OLD)], before: (call) => {
+      if (/\/reviews\/100$/.test(call.endpoint)) gh.stored.find((review) => review.id === 100).state = 'DISMISSED';
+    } });
+    const { result } = await published(gh, resultDoc());
+    expect(gh.writes().map((call) => call.method)).toEqual(['POST']);
+    expect(standing(gh)).toEqual([3]);
+    expect(result.reviewId).toBeNull();
+  });
+
+  it('the same for a reused review, and for one whose body is no longer this snapshot\'s', async () => {
+    for (const change of [(review) => { review.state = 'DISMISSED'; }, (review) => { review.body = reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'clean', baseSha: BASE }); },
+      (review) => { review.user = { login: 'someone-else' }; }]) {
+      const gh = github({ reviews: [block(3, OLD), block(4, OLD), covers(7)], before: (call) => {
+        if (call.method === 'PUT') change(gh.stored.find((review) => review.id === 7));
+      } });
+      const { result, lines } = await published(gh, noPost('already-reviewed'));
+      expect(gh.writes().map((call) => call.endpoint)).toEqual(['repos/o/r/pulls/42/reviews/3/dismissals']);
+      expect(result).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
+      expect(lines.some((line) => line.includes('Reconciliation stopped'))).toBe(true);
+    }
+  });
+
+  it('control: a covering review that stands lets every dismissal through and is reported', async () => {
+    const gh = github({ reviews: [block(3, OLD), block(4, OLD)] });
+    const { result, lines } = await published(gh, resultDoc());
+    expect(standing(gh)).toEqual([100]);
+    expect(result.reviewId).toBe(100);
+    expect(lines.some((line) => /Reconciliation stopped|No covering review/.test(line))).toBe(false);
+  });
+});
+
+describe('a review is reused only for the head, the base and the hunks it was made for', () => {
+  const prior = (over = {}, marker = {}) => ({ id: 7, state: 'COMMENTED', user: BOT, commit_id: HEAD,
+    body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE, ...marker }), ...over });
+  const cases = [
+    ['a review of this head against another base', prior({}, { baseSha: OTHER })],
+    ['a review whose marker records no base (written before the base was recorded)', prior({}, { baseSha: undefined })],
+    ['a review of the same hunks on another head', prior({ commit_id: OLD })],
+    ['a review GitHub places on no commit', prior({ commit_id: undefined })],
+    ['a review of other hunks', prior({}, { hunkHash: 'c'.repeat(64) })],
+  ];
+
+  it('the marker records the base, and one without a base still parses as this reviewer\'s', () => {
+    const marker = reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE });
+    expect(marker).toBe(`<!-- seriousgeese-pr-review:v2 hunks=${HASH} outcome=clean base=${BASE} -->`);
+    expect(parseMarker(marker)).toEqual({ hunkHash: HASH, outcome: 'clean', baseSha: BASE });
+    const legacy = reviewMarker({ hunkHash: HASH, outcome: 'clean' });
+    expect(legacy).toBe(`<!-- seriousgeese-pr-review:v2 hunks=${HASH} outcome=clean -->`);
+    expect(parseMarker(legacy)).toEqual({ hunkHash: HASH, outcome: 'clean' });
+    expect(markerReviews([prior({}, { baseSha: undefined })])[0].baseSha).toBeNull();
+    for (const bad of ['base=abc', `base=${BASE} extra`, `base=${'B'.repeat(40)}`]) {
+      expect(parseMarker(`<!-- seriousgeese-pr-review:v2 hunks=${HASH} outcome=clean ${bad} -->`), bad).toBeNull();
+    }
+    const at = { hunkHash: HASH, headSha: HEAD, baseSha: BASE };
+    expect(shouldSkip(markerReviews([prior()]), at)).toBe(true);
+    for (const [name, review] of cases) expect(shouldSkip(markerReviews([review]), at), name).toBe(false);
+  });
+
+  it('the review half skips only for a review of the same head, base and hunks; anything else is reviewed once more', async () => {
+    const skip = await produceReview({ env: ENV, api: github({ reviews: [prior()] }).api, review: answered(), log: () => {} });
+    expect(skip).toMatchObject({ action: 'none', reason: 'already-reviewed', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
+    for (const [name, review] of cases) {
+      const doc = await produceReview({ env: ENV, api: github({ reviews: [review] }).api, review: answered(), log: () => {} });
+      expect(doc.action, name).toBe('post');
+    }
+  });
+
+  it('the post half reuses only such a review; for any other it posts the new one', async () => {
+    const reused = github({ reviews: [prior()] });
+    expect(await publishTo(reused, resultDoc())).toEqual({ outcome: 'skipped', skipped: true, reviewId: 7 });
+    expect(reused.writes()).toEqual([]);
+    for (const [name, review] of cases) {
+      const gh = github({ reviews: [review] });
+      expect(await publishTo(gh, resultDoc()), name).toEqual({ outcome: 'clean', skipped: false, reviewId: 100 });
+      expect(gh.writes().map((call) => call.method), name).toEqual(['POST']);
+      // And a skip document is not acted on for it, and reports no review.
+      const skipped = github({ reviews: [block(3, OLD), review] });
+      expect(await publishTo(skipped, noPost('already-reviewed')), name).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
+      expect(skipped.writes(), name).toEqual([]);
+    }
+  });
+
+  it('what it posts records the base of the document', async () => {
+    const gh = github();
+    await publishTo(gh, resultDoc());
+    expect(gh.stored[0].body.split('\n')[0]).toBe(reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }));
+  });
+});
+
+describe('the review id is reported exactly when a covering review stands at the end of the run', () => {
+  const step = async (gh, doc) => {
+    const out = path.join(dir('review-id'), 'out');
+    const env = { ...ENV, GITHUB_OUTPUT: out, REVIEW_RESULT: JSON.stringify(doc) };
+    const code = await postJob({ env, publish: (options) => publishReview({ ...options, api: gh.api, log: () => {} }), log: () => {} });
+    return { code, ...outputs(out) };
+  };
+
+  it('posted now, or reused: the id of that review', async () => {
+    expect(await step(github(), resultDoc())).toEqual({ code: 0, outcome: 'clean', skipped: 'false', review_id: '100' });
+    expect(await step(github({ reviews: [covers(7)] }), resultDoc())).toEqual({ code: 0, outcome: 'skipped', skipped: 'true', review_id: '7' });
+    expect(await step(github({ reviews: [covers(7)] }), noPost('already-reviewed'))).toEqual({ code: 0, outcome: 'skipped', skipped: 'true', review_id: '7' });
+  });
+
+  it('the three reasons that make no request report none, even when a covering review stands', async () => {
+    for (const doc of [noPost('not-open'), noPost('draft'), noPost('provider-unavailable', { outcome: 'refused' })]) {
+      const gh = github({ reviews: [covers(7)] });
+      expect(await step(gh, doc), doc.reason).toEqual({ code: 0, outcome: 'skipped', skipped: 'true', review_id: '' });
+      expect(gh.calls, doc.reason).toEqual([]);
+    }
+  });
+
+  it('none when the skip was for a review that no longer stands, or the pull request moved, or the base did', async () => {
+    const gone = { ...covers(7), state: 'DISMISSED' };
+    expect((await step(github({ reviews: [gone] }), noPost('already-reviewed'))).review_id).toBe('');
+    expect((await step(github({ head: OTHER, reviews: [covers(7)] }), noPost('already-reviewed'))).review_id).toBe('');
+    const retargeted = github({ reviews: [covers(7)] });
+    retargeted.live.base = OTHER;
+    expect((await step(retargeted, noPost('already-reviewed'))).review_id).toBe('');
+    expect((await step(github({ head: OTHER }), resultDoc())).review_id).toBe('');
+  });
+
+  it('none when the posted review stopped covering the pull request before the run ended', async () => {
+    // The head moves right after the post: the review was posted, and covers nothing current.
+    const moved = github({ before: (call) => { if (call.method === 'POST') call.live.head = OTHER; } });
+    expect(await step(moved, resultDoc())).toEqual({ code: 0, outcome: 'clean', skipped: 'false', review_id: '' });
+    // A maintainer dismisses it at once.
+    const dismissed = github({ before: (call) => { if (/\/reviews\/100$/.test(call.endpoint)) dismissed.stored[0].state = 'DISMISSED'; } });
+    expect((await step(dismissed, resultDoc())).review_id).toBe('');
+  });
+});
+
+describe('a shortened review says what it holds, and promises no copy that does not exist', () => {
+  const wide = (index, base) => ({ ...base, path: `src/dir/file${index}.ts`, line: index + 1, rule: `rule/${index}`, rationale: `${index} ${'r'.repeat(3000)}`, action: `${index} ${'a'.repeat(3000)}` });
+  const blockers = Array.from({ length: 90 }, (_, index) => wide(index, blocking));
+  const minors = Array.from({ length: 10 }, (_, index) => wide(100 + index, minor));
+  const doc = resultDoc({ outcome: 'findings', summary: 'S'.repeat(8000), findings: [...blockers, ...minors] });
+  /** The counts a shortened body states about itself. */
+  const stated = (body) => {
+    const minorLine = /^- Minor findings: (\d+) of (\d+) are in the JSON block(?:; (\d+) are left out)?\.$/m.exec(body);
+    const blockingLine = /^- Blocking findings: (\d+) of (\d+) are listed with their text(?:, (\d+) more by location only)?(?:; (\d+) are not listed)?\. (.+)$/m.exec(body);
+    return { minor: minorLine?.slice(1).map((n) => Number(n ?? 0)), blocking: blockingLine?.slice(1, 5).map((n) => Number(n ?? 0)), promise: blockingLine?.[5] };
+  };
+  /** What the body really holds. */
+  const held = (body) => ({
+    withText: body.split('\n').filter((line) => line.startsWith('- **blocking** ') && line.includes(' Action: ')).length,
+    byLocation: body.split('\n').filter((line) => line.startsWith('- **blocking** ') && !line.includes(' Action: ')).length,
+    json: jsonBlock(body).findings.length,
+  });
+
+  it('an oversized review refused with 422 is posted body-only, with true counts and no pointer to inline comments', async () => {
+    const summary = path.join(dir('summary'), 'summary.md');
+    const gh = github({ refuseInline: true });
+    const result = await publishReview({ env: { ...ENV, GITHUB_STEP_SUMMARY: summary }, api: gh.api, result: JSON.stringify(doc), log: () => {} });
+    expect(result).toEqual({ outcome: 'findings', skipped: false, reviewId: 100 });
+    const [first, retry] = gh.calls.filter((call) => call.method === 'POST').map((call) => call.body);
+    expect([first.comments.length, retry.comments.length]).toEqual([90, 0]);
+    for (const body of [first.body, retry.body]) {
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(BODY_LIMIT);
+      expect(body).toContain(BODY_SHORTENED);
+      const says = stated(body);
+      const has = held(body);
+      expect(says.minor).toEqual([has.json, 10, 10 - has.json]);
+      expect(says.blocking).toEqual([has.withText, 90, has.byLocation, 90 - has.withText - has.byLocation]);
+      expect(has.json).toBeLessThan(10);
+      expect(has.withText).toBeLessThan(90);
+      // Every blocker keeps at least its place.
+      expect(has.withText + has.byLocation).toBe(90);
+      expect(body).toContain('- **blocking** src/dir/file89.ts:90 — rule/89');
+      expect(body).toContain(`${has.json} of them are in the JSON block below; the other ${10 - has.json} are left out of this review.`);
+      // No promise of a fuller copy in the run.
+      expect(body).not.toMatch(/holds the full output|full output/);
+      expect(body).toContain('Text left out here is kept nowhere else, unless the workflow itself stores the result of the review job.');
+      expect(body.split('\n').at(-1)).toMatch(/^\[Review run\]\(/);
+    }
+    // Only the review that HAS inline comments points at them.
+    expect(stated(first.body).promise).toBe('Each of the 90 is also an inline comment on the changed lines, with its full text.');
+    expect(stated(retry.body).promise).toBe('This review has no inline comments, so what is not listed here is not in this review.');
+    expect(retry.body).not.toContain('inline comment on the changed lines');
+    // The stored review and the step summary are the body that was accepted.
+    expect(gh.stored[0].body).toBe(retry.body);
+    expect(readFileSync(summary, 'utf8')).toBe(`${retry.body}\n`);
+  });
+
+  it('a body that fits states no counts', async () => {
+    const gh = github();
+    await publishTo(gh, resultDoc({ outcome: 'findings', findings: [blocking, minor] }));
+    expect(gh.stored[0].body).not.toContain(BODY_SHORTENED);
+    expect(stated(gh.stored[0].body)).toEqual({ minor: undefined, blocking: undefined, promise: undefined });
   });
 });

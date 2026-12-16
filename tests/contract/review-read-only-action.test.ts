@@ -400,13 +400,23 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
         'It can replace this action with anything, or add a step that reads the provider key or uses the write token.',
         'This action cannot defend against that',
         'who may push to the repository, and a required human review of every change under `.github/workflows/`, for example through code owners',
+        // What that review does and does not control.
+        'A required review decides what may be merged. It does not decide what runs',
+        'as soon as the branch is pushed and before anyone has approved it',
+        'everyone who can push a branch to the repository is trusted with both',
       ],
       // 2. Fork pull requests get no secrets and a read-only token: what the action then does.
       forks: [
-        'GitHub withholds secrets from them and gives their jobs a read-only token.',
-        'the `review` job fails with `verdict: error`, whatever `required` says',
-        'The post job does not run, and could not write if it did.',
-        'Nothing is posted and nothing is dismissed.',
+        'They are not supported, and the example skips them with an `if:` on the `review` job',
+        'GitHub withholds secrets from a fork\'s pull request and gives its jobs a read-only token',
+        // The failure is stated only for a run that needs the model; the others are named.
+        'what happens depends on whether the run needs the model',
+        'When it does, the review half has no provider key',
+        'the `review` job fails with `verdict: error`, whatever `required` says, and the post job does not run',
+        'When it does not (a draft, a closed pull request, a review that already covers the snapshot, or a pull request refused before the model is asked',
+        'the `review` job ends green and the post job runs with a token that cannot write',
+        'Either way nothing is posted and nothing is dismissed.',
+        'A skipped job counts as passing where GitHub requires a check',
       ],
       // 3. What the post half bounds, and what it does not prove.
       guarantee: [
@@ -417,14 +427,26 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
         'It does not prove the verdict is honest.',
         'can fabricate findings, block a pull request, report a clean review, choose a skip, or put arbitrary text into the review',
         'it is the same trust as running the review and the post in one job',
+        'Before each dismissal it reads that review again and stops, with a notice, if it was dismissed or replaced in the meantime.',
+        'A block GitHub records against no valid commit is left standing and named in a notice.',
+        // Equivalence across heads is the producer's word.
+        'It cannot check that the digest is the digest of that diff',
+        'therefore rests on the review half\'s digest and verdict',
       ],
       // 4. A gate needs evidence that the current head was reviewed, not only the absence of a block.
       gate: [
         'A gate that requires the review must not pass merely because no review blocks.',
-        'A pull request that was never reviewed has no blocking review either.',
-        'whose `Reviewed head:` line names the current head commit',
-        'the `review` job succeeded with a `verdict` of `approved`, `changes-requested` or `skipped` and the post job succeeded',
-        'Then also require that no marker review stands in `CHANGES_REQUESTED`.',
+        'A pull request that was never reviewed has no blocking review either, and neither has one whose base changed after it was reviewed.',
+        '1. the `review-post` job succeeded: not failed, and not skipped;',
+        '2. its `review-id` output is not empty;',
+        '3. no review by this reviewer stands in `CHANGES_REQUESTED`.',
+        'a review by this reviewer stood for the pull request\'s current head, base and reviewed hunks',
+        'It is empty for a draft, a closed pull request and a provider outage',
+        'A green run with an empty `review-id` is not a review.',
+        // The gate reads the covering review again.
+        'read the review `review-id` names once more and require that it is still standing',
+        'recorded by GitHub against the current head commit',
+        'the current base commit in the marker\'s `base=` field',
       ],
     };
     for (const [point, claims] of Object.entries(points)) for (const claim of claims) expect(model, `${point}: ${claim}`).toContain(claim);
@@ -433,9 +455,67 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     // What it says of the code is what the code does.
     expect(driver).toContain("export const NO_POST_REASONS = Object.freeze(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);");
     for (const reason of ['not-open', 'draft', 'already-reviewed', 'provider-unavailable']) expect(model, reason).toContain(`\`${reason}\``);
+    // The gate's job in the section reads the post job's result and its review id, and nothing weaker.
+    const gate = section.slice(at).match(/```yaml\n( {2}review-gate:\n[\s\S]*?)```/)?.[1] ?? '';
+    expect(gate).toContain('needs: [review-post]');
+    expect(gate).toContain('if: always()');
+    expect(gate).toContain('POST_RESULT: $' + '{{ needs.review-post.result }}');
+    expect(gate).toContain('REVIEW_ID: $' + '{{ needs.review-post.outputs.review-id }}');
+    expect(gate).toContain('[ "$POST_RESULT" = "success" ] && [ -n "$REVIEW_ID" ]');
+    expect(gate).not.toMatch(/verdict/);
+    expect(driver).toMatch(/outcome=\(clean\|findings\|unreviewed\)\(\?: base=\(\[a-f0-9\]\{40\}\)\)\? -->/);
+    expect(driver).toContain('return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(posted.id) });');
+    expect(driver).toContain('return nothing(await confirmed(standing.id));');
     expect(driver).toContain('`Reviewed head: ${headSha}`');
     expect(read('engine', 'review-outcome.mjs')).toContain("return { exitCode: 1, annotation: 'error', verdict: 'error', provider: '' };");
     expect(read('engine', 'review-outcome.mjs')).toContain("export const REQUIRED_REVIEW_VERDICTS = Object.freeze(['approved', 'changes-requested', 'skipped']);");
+  });
+
+  it('the example triggers on a base change, skips forks, and hands the gate the review id', () => {
+    const example = section.slice(section.indexOf('```yaml'), section.indexOf('```\n', section.indexOf('```yaml') + 7));
+    expect(example).toMatch(/^ {4}types: \[opened, synchronize, reopened, ready_for_review, edited\]$/m);
+    expect(example.replace(/\s+#? ?/g, ' ')).toContain('`edited` covers a change of the base branch, which pushes nothing. The action does not use the event\'s payload for it: it reads the base and the head from the API.');
+    // Forks are skipped on the job that everything else needs.
+    expect(example).toMatch(/^ {2}review:\n {4}# Not for pull requests from forks: see "Trust model" below\.\n {4}if: github\.event\.pull_request\.head\.repo\.full_name == github\.repository$/m);
+    expect(example).toMatch(/^ {2}review-post:\n {4}needs: \[review\]$/m);
+    // The post job exposes the review id of its post step.
+    const post = example.slice(example.indexOf('  review-post:'));
+    expect(post).toContain('    outputs:\n      review-id: $' + '{{ steps.post.outputs.review-id }}\n');
+    expect(post).toMatch(/^ {6}- id: post\n {8}uses: SeriousGeese\/ci-tooling\/actions\/pr-review-read-only@/m);
+    expect(yml).toContain('value: $' + '{{ steps.post.outputs.review_id }}');
+    const described = yml.slice(yml.indexOf('  review-id:'), yml.indexOf('runs:')).replace(/\s+/g, ' ');
+    expect(described).toContain('Not empty exactly when, at the end of the post half, a review by this reviewer stood for the pull request\'s current head, base and reviewed hunks');
+    expect(described).toContain('including for a draft, a closed pull request and a provider outage');
+    expect(flat).toContain('| `review-id` | post | Not empty exactly when, at the end of the post half, a review by this reviewer stood for the current head, base and reviewed hunks');
+  });
+
+  it('says what a read followed by a write leaves open, what is reused, and what a shortened review holds', () => {
+    for (const claim of [
+      // The residual race, and who closes it.
+      'The group orders runs of this workflow and nothing else.',
+      'A push, or a maintainer dismissing a review, can still land between a read and the write that follows it',
+      'That residual race is why a gate reads the covering review again itself',
+      // The stale-head claim, qualified.
+      'The post half sends nothing once it has read a head or base that is not the document\'s',
+      'A push that lands after that read and before the write is not excluded',
+      // Reuse needs head, base and hunks; a marker without a base is never reused.
+      'A new head or another base is reviewed again, even when its hunks are the same.',
+      'Only one that stands, that GitHub records against the current head, and whose marker names the current base and the same digest of the reviewed hunks.',
+      'A review whose marker records no base, from a revision of this action before it did, is never reused: the pull request is reviewed once more.',
+      // Dismissal needs a full commit id.
+      'a block with none, or a malformed one, cannot be shown to be superseded, so it is left standing and a notice names it',
+      // A shortened review.
+      'It then says how many findings of each kind it holds and how many it left out.',
+      'The run keeps no fuller copy than the review.',
+      // The aggregate cap.
+      'That cap is a limit of its own and applies on both sides: the review job refuses to write a larger document, and the post job refuses to read one.',
+      'It can be reached before any single field exceeds its own limit',
+    ]) expect(flat, claim).toContain(claim);
+    expect(flat).not.toContain('or post for a head that is no longer the head');
+    expect(flat).not.toContain('more than a review with the most findings allowed can need');
+    expect(flat).not.toMatch(/rebase or a re-run costs no model call/);
+    // The cap is enforced where the guide says: on the write and on the read.
+    expect(driver.match(/MAX_RESULT_BYTES/g)?.length).toBeGreaterThanOrEqual(3);
   });
 
   it('has migration notes: the verdict is decided before the post, an empty one is no pass, the prompt is generic', () => {

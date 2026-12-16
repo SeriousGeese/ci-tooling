@@ -131,7 +131,11 @@ outputs:
     description: '`true` when the post half posted nothing, `false` when it posted a review.'
     value: ${{ steps.post.outputs.skipped }}
   review-id:
-    description: 'The id of the review that stands for the reviewed head: the one the post half posted, or the one already there. Empty when there is none.'
+    description: >-
+      Not empty exactly when, at the end of the post half, a review by this
+      reviewer stood for the pull request's current head, base and reviewed
+      hunks: the one it posted, or one already there. Empty otherwise,
+      including for a draft, a closed pull request and a provider outage.
     value: ${{ steps.post.outputs.review_id }}
 runs:
   using: composite

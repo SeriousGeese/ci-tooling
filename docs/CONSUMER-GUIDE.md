@@ -347,8 +347,10 @@ of two things, and nothing else:
 
 Whether a finding blocks is derived from its severity alone, never taken from
 the model. A re-review dismisses the reviewer's own REQUEST_CHANGES on an
-earlier head. A head whose changed hunks match the newest review is not reviewed again, so a
-rebase or a re-run costs no model call. A draft is skipped. When the reviewer
+earlier head. A run for a head and base whose newest review already read the
+same hunks is not reviewed again, so a re-run costs no model call. A new head
+or another base is reviewed again, even when its hunks are the same. A draft
+is skipped. When the reviewer
 itself fails (an outage, a timeout) nothing is posted.
 
 ### Adopting it: two jobs
@@ -359,7 +361,11 @@ both the provider key and a token that can write to the pull request:
 ```yaml
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `edited` covers a change of the base branch, which pushes nothing. The
+    # action does not use the event's payload for it: it reads the base and
+    # the head from the API. An edit of the title alone costs no model call
+    # once a review covers the head and base.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions: {}
 
@@ -370,6 +376,8 @@ concurrency:
 
 jobs:
   review:
+    # Not for pull requests from forks: see "Trust model" below.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -397,8 +405,11 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+    outputs:
+      review-id: ${{ steps.post.outputs.review-id }}
     steps:
-      - uses: SeriousGeese/ci-tooling/actions/pr-review-read-only@<full sha> # vX.Y.Z
+      - id: post
+        uses: SeriousGeese/ci-tooling/actions/pr-review-read-only@<full sha> # vX.Y.Z
         with:
           mode: post
           pr-number: ${{ github.event.pull_request.number }}
@@ -419,7 +430,11 @@ pull request again right before it posts and before each dismissal, and writes
 nothing more once the head or the base is no longer the one that was reviewed.
 That check and the write after it are still two requests, so two runs for the
 same pull request must not overlap: the group makes the second wait for the
-first. With `cancel-in-progress: false` a run is never stopped between posting
+first. The group orders runs of this workflow and nothing else. A push, or a
+maintainer dismissing a review, can still land between a read and the write
+that follows it, and GitHub offers no write that is conditional on what was
+read. That residual race is why a gate reads the covering review again
+itself: see "What a gate must check". With `cancel-in-progress: false` a run is never stopped between posting
 its review and dismissing the ones it supersedes. If one is interrupted there
 anyway, the next run for that head finds its review already posted, posts
 nothing, and finishes the dismissals before it reports success.
@@ -445,16 +460,29 @@ anything, or add a step that reads the provider key or uses the write token.
 This action cannot defend against that, because it would not be the code that
 runs. The defence is yours: who may push to the repository, and a required
 human review of every change under `.github/workflows/`, for example through
-code owners and a rule that requires their approval.
+code owners and a rule that requires their approval. Know what each of the two
+does. A required review decides what may be merged. It does not decide what
+runs: the workflow of a pull request runs, with the provider key and the write
+token, as soon as the branch is pushed and before anyone has approved it. So
+the assumption this action rests on is that everyone who can push a branch to
+the repository is trusted with both.
 
-**Pull requests from forks.** GitHub withholds secrets from them and gives
-their jobs a read-only token. The review half then has no provider key, which
-it treats as a misconfiguration and not as an outage: the `review` job fails
-with `verdict: error`, whatever `required` says. The post job does not run,
-and could not write if it did. Nothing is posted and nothing is dismissed.
-Pull requests opened by Dependabot are handled by GitHub the same way. If you
-need reviews on fork pull requests, this action as documented here does not
-provide them.
+**Pull requests from forks.** They are not supported, and the example skips
+them with an `if:` on the `review` job; `review-post` needs that job, so it
+is skipped too. GitHub withholds secrets from a fork's pull request and gives
+its jobs a read-only token, so the action can never post there. Without the
+`if:`, what happens depends on whether the run needs the model. When it does,
+the review half has no provider key, which it treats as a misconfiguration and
+not as an outage: the `review` job fails with `verdict: error`, whatever
+`required` says, and the post job does not run. When it does not (a draft, a
+closed pull request, a review that already covers the snapshot, or a pull
+request refused before the model is asked, such as one that is too large) the
+`review` job ends green and the post job runs with a token that cannot write:
+it posts nothing, and fails if it had a review to post or to dismiss. Either
+way nothing is posted and nothing is dismissed. Pull requests opened by
+Dependabot are handled by GitHub the same way. A skipped job counts as passing
+where GitHub requires a check, which is one more reason the gate below asks
+for evidence and not for the absence of a failure.
 
 **What the post half guarantees.** It bounds three things, whatever document it
 is handed:
@@ -466,7 +494,10 @@ is handed:
   renders itself. It cannot approve, and a document with nothing to post can
   never post.
 - *What it dismisses:* this reviewer's own REQUEST_CHANGES on an earlier
-  commit, and only once a review of the current head stands.
+  commit, and only once a review of the current head stands. Before each
+  dismissal it reads that review again and stops, with a notice, if it was
+  dismissed or replaced in the meantime. A block GitHub records against no
+  valid commit is left standing and named in a notice.
 
 **What it does not guarantee.** It does not prove the verdict is honest. The
 document is the review half's word. A review half that was subverted can
@@ -475,6 +506,13 @@ or put arbitrary text into the review, within the bounds above. Splitting the
 jobs does not change that: it is the same trust as running the review and the
 post in one job. What the split buys is narrower: the job that talks to the
 model holds no token that can write, and the job that writes holds no key.
+
+One consequence is easy to miss. The post half checks that the document's head
+and base are the pull request's, and that a review it reuses records that
+head, that base and the document's digest of the reviewed hunks. It cannot
+check that the digest is the digest of that diff: it never sees the diff. That
+a review of one head supersedes a block on an earlier head therefore rests on
+the review half's digest and verdict.
 
 **A document with nothing to post says why.** The post half refuses one that
 does not carry a `reason` from the four the review half has (`not-open`,
@@ -487,16 +525,45 @@ not stop a subverted review half from choosing to skip.
 
 **What a gate must check.** A gate that requires the review must not pass
 merely because no review blocks. A pull request that was never reviewed has no
-blocking review either. Require positive evidence for the current head: a
-review by this reviewer, in the state `COMMENTED`, whose marker is its first
-line and whose `Reviewed head:` line names the current head commit; or, in
-the same workflow run, the `review` job succeeded with a `verdict` of
-`approved`, `changes-requested` or `skipped` and the post job succeeded. Then
-also require that no marker review stands in `CHANGES_REQUESTED`. The second
-form is the one that holds after a rebase that changes no hunk: that head is
-not reviewed again, so the standing review names the earlier head. It rests on
-the run's own outputs, which are only as trustworthy as the workflow that
-produced them (see "What you may trust from its outputs").
+blocking review either, and neither has one whose base changed after it was
+reviewed. A required review passes only when all three hold for the run of the
+current head:
+
+1. the `review-post` job succeeded: not failed, and not skipped;
+2. its `review-id` output is not empty;
+3. no review by this reviewer stands in `CHANGES_REQUESTED`.
+
+`review-id` is not empty exactly when, at the end of the post job, a review by
+this reviewer stood for the pull request's current head, base and reviewed
+hunks: the one it posted, or one already there that it reused. It is empty for
+a draft, a closed pull request and a provider outage, when the pull request
+moved during the run, and when the covering review was dismissed during the
+run. A green run with an empty `review-id` is not a review.
+
+The first two conditions are job results and outputs:
+
+```yaml
+  review-gate:
+    needs: [review-post]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          POST_RESULT: ${{ needs.review-post.result }}
+          REVIEW_ID: ${{ needs.review-post.outputs.review-id }}
+        run: |
+          [ "$POST_RESULT" = "success" ] && [ -n "$REVIEW_ID" ]
+```
+
+The third needs the pull request's reviews. While it reads them, the gate
+should also read the review `review-id` names once more and require that it is
+still standing: from the reviewer's login, in the state `COMMENTED`, recorded
+by GitHub against the current head commit, with the marker as its first line
+and the current base commit in the marker's `base=` field. That closes the
+time between the post job's last read and the gate's decision, in which a push
+or a dismissal can land. The outputs themselves are only as trustworthy as the
+workflow that produced them (see "What you may trust from its outputs").
 
 ### Your own prompt
 
@@ -549,7 +616,8 @@ reviewer's instructions.
 | `provider` | review | `answered`, `refused` (an outage) or empty. |
 | `provider-class` | review | With `refused`: `refused` (402), `quota` (429), `provider-error` (5xx), `timeout` or `malformed`. |
 | `outcome` | post | `clean`, `findings` or `unreviewed` when a review was posted; `skipped` when nothing was. |
-| `skipped`, `review-id` | post | Whether nothing was posted, and the id of the review that stands for this head: the one posted, or the one that was already there. |
+| `skipped` | post | `true` when nothing was posted. |
+| `review-id` | post | Not empty exactly when, at the end of the post half, a review by this reviewer stood for the current head, base and reviewed hunks: the one posted, or one already there. Empty for a draft, a closed pull request and an outage. See "What a gate must check". |
 
 **When the provider is down.** By default an outage fails the `review` job. With
 `required: 'false'` an outage (out of credits, rate limited, a 5xx, a timeout,
@@ -569,16 +637,37 @@ starts with the marker line (`<!-- seriousgeese-pr-review:v2 ...`), from the
 reviewer's login, is in the state `CHANGES_REQUESTED`. The marker counts only
 as the exact first line of the body; the action itself ignores one quoted
 anywhere else, and so should the gate. That is half of a gate: the other half,
-evidence that the current head was reviewed at all, is under "Trust model".
+evidence that the current head and base were reviewed at all, is under "Trust
+model".
 
 **Which reviews it dismisses.** Only its own: a review from one of the
 reviewer's logins, whose first line is the marker, in the state
 `CHANGES_REQUESTED`, recorded against a commit that is not the current head.
+GitHub has to give that commit as a full commit id: a block with none, or a
+malformed one, cannot be shown to be superseded, so it is left standing and a
+notice names it. Each dismissal is made only while the review that supersedes
+the block still stands, which is read again before every one.
 A block on the current head is never dismissed by the action. It goes when a
 later head is reviewed, or when a maintainer dismisses it. One case follows
 from that: retargeting a pull request to another base without pushing leaves
 an earlier block on the same head standing beside the new review, for a
 maintainer to dismiss.
+
+**Which reviews it reuses.** Only one that stands, that GitHub records against
+the current head, and whose marker names the current base and the same digest
+of the reviewed hunks. All three, because a review is made under rules read
+from its base (which binary file types the base tracks): the same hunks
+against another base were not reviewed under the new base's rules. The marker
+records the base for that purpose. A review whose marker records no base, from
+a revision of this action before it did, is never reused: the pull request is
+reviewed once more.
+
+**A review too long for one body** is shortened by leaving out whole findings,
+never by cutting one. It then says how many findings of each kind it holds and
+how many it left out. Blocking findings keep at least their location and rule
+where that fits, and are inline comments as well unless GitHub refused those.
+The run keeps no fuller copy than the review. If you want one, store the
+review job's `result-file` as an artifact.
 
 ### What crosses between the jobs
 
@@ -595,16 +684,19 @@ severity, the review event from the findings, and the review body is rendered
 there, with every piece of reviewer text escaped so it cannot mention, link or
 forge the marker or open a block that swallows the rest of the review. Then it
 reads the pull request and posts nothing if the head or the base has moved, if
-it is a draft or closed, or if the newest review already read the same hunks,
-so running the post job twice posts once.
+it is a draft or closed, or if the newest review already read the same hunks
+of this head against this base, so running the post job twice posts once.
 
 A job output larger than about 100 KB cannot be handed to the next job safely,
 so a result that large leaves `result` empty, with a warning, and the post job
 fails. That takes dozens of long findings. For a larger result, pass the file
 instead: upload `steps.review.outputs.result-file` as an artifact, download it
 in the post job, and give its path as `result-file`. A file may hold up to
-4,000,000 bytes, which is more than a review with the most findings allowed
-can need; the post job refuses a larger one. GitHub also withholds a job
+4,000,000 bytes. That cap is a limit of its own and applies on both sides: the
+review job refuses to write a larger document, and the post job refuses to
+read one. It can be reached before any single field exceeds its own limit: a
+hundred findings of the greatest length allowed, in text of three or four
+bytes a character, add up to more. Such a review fails; it is not cut. GitHub also withholds a job
 output that contains a secret's value; the post job fails on that too. It never
 reads "no result" as "nothing to post".
 
@@ -679,8 +771,13 @@ So:
   do the same if you read the document yourself.
 - **The post job trusts the review job's decision, not its shape.** A review job
   that was subverted could have a clean result posted, which would dismiss this
-  reviewer's standing REQUEST_CHANGES. It could not approve, push, post on
-  another pull request, or post for a head that is no longer the head.
+  reviewer's standing REQUEST_CHANGES. It could not approve, push or post on
+  another pull request. The post half sends nothing once it has read a head or
+  base that is not the document's, and the review it posts names the commit
+  that was reviewed. A push that lands after that read and before the write is
+  not excluded: the review then stands against the earlier commit, and the
+  new head gets its own run. The post half reads once more before it reports
+  a `review-id`; what lands after that is for the gate's own read.
 
 ## Verifying an adoption
 

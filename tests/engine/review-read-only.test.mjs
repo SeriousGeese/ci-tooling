@@ -80,17 +80,23 @@ test('boundBody keeps the marker and the last line when it shortens', () => {
 });
 
 test('markerReviews, shouldSkip, staleRequests and previousFindings read the bot reviews and nothing else', () => {
-  const mine = (id, state, outcome, hash = HASH, extra = '') => ({ id, state, user: BOT, body: `${reviewMarker({ hunkHash: hash, outcome })}\n${extra}` });
+  const mine = (id, state, outcome, hash = HASH, extra = '') => ({ id, state, user: BOT, commit_id: HEAD,
+    body: `${reviewMarker({ hunkHash: hash, outcome, baseSha: BASE })}\n${extra}` });
+  const at = (hunkHash, over = {}) => ({ hunkHash, headSha: HEAD, baseSha: BASE, ...over });
   const reviews = [mine(3, 'CHANGES_REQUESTED', 'findings', 'c'.repeat(64)), { id: 4, state: 'APPROVED', user: { login: 'example-user' }, body: 'lgtm' },
     mine(2, 'DISMISSED', 'findings'), { id: 5, state: 'COMMENTED', user: BOT, body: 'not a marker review' }];
   const marked = markerReviews(reviews);
   assert.deepEqual(marked.map(r => r.id), [2, 3]);
-  assert.equal(shouldSkip(marked, 'c'.repeat(64)), true, 'the newest marker review read these hunks and stands');
-  assert.equal(shouldSkip(marked, HASH), false, 'different hunks');
-  assert.equal(shouldSkip(markerReviews([mine(9, 'DISMISSED', 'findings')]), HASH), false, 'a dismissed review re-opens the question');
-  assert.equal(shouldSkip([], HASH), false);
-  assert.deepEqual(staleRequests(marked, 7).map(r => r.id), [3]);
-  assert.deepEqual(staleRequests(marked, 3), []);
+  assert.equal(shouldSkip(marked, at('c'.repeat(64))), true, 'the newest marker review read these hunks of this head against this base, and stands');
+  assert.equal(shouldSkip(marked, at(HASH)), false, 'different hunks');
+  assert.equal(shouldSkip(marked, at('c'.repeat(64), { headSha: 'f'.repeat(40) })), false, 'the same hunks on another head');
+  assert.equal(shouldSkip(marked, at('c'.repeat(64), { baseSha: 'f'.repeat(40) })), false, 'the same hunks against another base');
+  assert.equal(shouldSkip(markerReviews([mine(9, 'DISMISSED', 'findings')]), at(HASH)), false, 'a dismissed review re-opens the question');
+  assert.equal(shouldSkip([], at(HASH)), false);
+  // Review 3 is recorded against HEAD: it is stale only for a run whose head is another commit.
+  assert.deepEqual(staleRequests(marked, 7, 'f'.repeat(40)).map(r => r.id), [3]);
+  assert.deepEqual(staleRequests(marked, 7, HEAD), []);
+  assert.deepEqual(staleRequests(marked, 3, 'f'.repeat(40)), []);
   const withJson = markerReviews([mine(8, 'COMMENTED', 'clean', HASH, '```json\n' + JSON.stringify({ schema: FINDINGS_SCHEMA, findings: [
     { path: 'src/lib/x.ts', rule: 'x/naming', anchor: 'foo', rationale: 'Name.', action: 'Rename.' }, { path: '../bad', rule: 'r' }] }) + '\n```')]);
   assert.deepEqual(previousFindings(withJson).map(f => [f.id, f.path, f.rule]), [['P-1', 'src/lib/x.ts', 'x/naming']]);
@@ -114,6 +120,14 @@ function harness({ reviews = [], result, head = HEAD, draft = false, state = 'op
       return { id: 99 };
     }
     if (/\/dismissals$/.test(endpoint)) return {};
+    const one = /^repos\/o\/r\/pulls\/42\/reviews\/(\d+)$/.exec(endpoint);
+    if (one && method === 'GET') {
+      const listed = reviews.find(review => /** @type {{ id: number }} */ (review).id === Number(one[1]));
+      if (listed) return listed;
+      // Review 99 is the one this run posted: GitHub returns it as it was accepted.
+      const sent = calls.filter(call => call.method === 'POST' && call.endpoint === 'repos/o/r/pulls/42/reviews').at(-1);
+      return { id: 99, state: sent.body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', user: BOT, body: sent.body.body, commit_id: sent.body.commit_id };
+    }
     throw new Error(`unexpected ${method} ${endpoint}`);
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-test-'));
@@ -131,7 +145,7 @@ function harness({ reviews = [], result, head = HEAD, draft = false, state = 'op
 const model = { tier: 'openrouter', model: 'vendor/m' };
 
 test('a clean review is a COMMENT and dismisses the stale block; findings are a REQUEST_CHANGES with inline comments', async () => {
-  const stale = { id: 3, state: 'CHANGES_REQUESTED', user: BOT, body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
+  const stale = { id: 3, state: 'CHANGES_REQUESTED', user: BOT, commit_id: 'e'.repeat(40), body: reviewMarker({ hunkHash: 'c'.repeat(64), outcome: 'findings' }) };
   const clean = harness({ reviews: [stale], result: { response: { summary: 'Fine.', fixes: [] }, model, reviewedFiles: [], hunkHash: HASH } });
   const outcome = await clean.run();
   assert.deepEqual(outcome, { outcome: 'clean', skipped: false, reviewId: 99 });
@@ -153,7 +167,7 @@ test('a clean review is a COMMENT and dismisses the stale block; findings are a 
 });
 
 test('the same hunks are not reviewed twice; a moved head posts nothing; a draft posts nothing', async () => {
-  const prior = { id: 3, state: 'COMMENTED', user: BOT, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) };
+  const prior = { id: 3, state: 'COMMENTED', user: BOT, commit_id: HEAD, body: reviewMarker({ hunkHash: HASH, outcome: 'clean', baseSha: BASE }) };
   const same = harness({ reviews: [prior], result: { response: { summary: 'x', fixes: [] }, model, hunkHash: HASH } });
   assert.deepEqual(await same.run(), { outcome: 'skipped', skipped: true, reviewId: 3 });
   assert.ok(!same.calls.some(c => c.method === 'POST'));
@@ -368,7 +382,7 @@ test('a refusal that reached the snapshot carries its hunk hash, so the next run
   assert.equal((await refused.run()).outcome, 'unreviewed');
   const posted = refused.calls.find(c => c.method === 'POST');
   assert.equal(/** @type {{ hunkHash: string }} */ (parseMarker(posted.body.body)).hunkHash, HASH, 'the refusal review is marked with the snapshot hash, not a head-derived one');
-  const again = harness({ reviews: [{ id: 3, state: 'CHANGES_REQUESTED', user: BOT, body: posted.body.body }],
+  const again = harness({ reviews: [{ id: 3, state: 'CHANGES_REQUESTED', user: BOT, commit_id: HEAD, body: posted.body.body }],
     result: { response: { summary: 'x', fixes: [] }, model, hunkHash: HASH } });
   assert.equal((await again.run()).skipped, true);
   assert.ok(!again.calls.some(c => c.method === 'POST'));
@@ -794,6 +808,10 @@ async function e2eJob(t, response, answerModel = model, provider = answers(respo
     if (endpoint === 'repos/o/r/pulls/42') return live();
     if (endpoint.startsWith('repos/o/r/pulls/42/reviews?')) return [];
     if (endpoint === 'repos/o/r/pulls/42/reviews' && method === 'POST') { posts.push(body); return { id: 99 }; }
+    if (endpoint === 'repos/o/r/pulls/42/reviews/99' && method === 'GET') {
+      const sent = posts.at(-1);
+      return { id: 99, state: sent.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', user: BOT, body: sent.body, commit_id: sent.commit_id };
+    }
     throw new Error(`unexpected ${method} ${endpoint}`);
   };
   const review = (context, pr, reviewEnv, options) => reviewSnapshot(context, pr, reviewEnv, { ...options, execute: /** @type {any} */ (execute), mask: () => {} });
