@@ -448,13 +448,21 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
         'require all three of these at the moment it decides',
         '3. **The pull request is open, and its head and base are still the ones that were reviewed.**',
         '4. **The review `review-id` names is the covering review.**',
-        'its author is the publisher\'s login',
+        // Several logins are one reviewer: the author is any of them, and a block under any of them counts.
+        'its author is one of the reviewer\'s logins (every login in `reviewer-logins`, or the workflow\'s own when that input is empty)',
         'its state is `COMMENTED`',
         'GitHub records it against the pull request\'s current head commit',
         'its first line is the marker',
         'the marker\'s `base=` field is the pull request\'s current base commit',
         'the marker\'s `hunks=` digest is the `hunkHash` of the review job\'s `result`',
-        '5. **No review by that login stands in `CHANGES_REQUESTED` with the marker as its first line.**',
+        '5. **No review by any of the reviewer\'s logins stands in `CHANGES_REQUESTED` with a marker as its first line.**',
+        'Every login, not only the author of the review in check 4',
+        'a block posted under one of them stands while a clean review under another is named',
+        'Any marker, with or without a `base=` field, and whatever head, base or hunks it records',
+        // The gate job runs whatever its dependencies did, and names both jobs it reads.
+        'It runs whatever happened to the jobs before it, with `if: always()` on the job or an equivalent',
+        'a required job that is skipped because a dependency failed or was skipped counts as passing',
+        '`review-post` for these two, and `review` as well for the `result` that check 4 below reads',
         'Read the pull request\'s reviews to the last page',
         // What the output is evidence of, and how a decision ages.
         '`review-id` is evidence, not a guarantee.',
@@ -496,8 +504,15 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     expect(section).not.toMatch(/^\s*review-gate:/m);
     expect(fragment).not.toMatch(/verdict/);
     expect(driver).toMatch(/outcome=\(clean\|findings\|unreviewed\)\(\?: base=\(\[a-f0-9\]\{40\}\)\)\? -->/);
-    expect(driver).toContain('return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(id) });');
-    expect(driver).toContain('return nothing(await confirmed(standing.id));');
+    expect(model).not.toContain('No review by that login');
+    expect(model).not.toContain('the publisher\'s login');
+    // The action itself takes several logins as one reviewer, which is why the gate must.
+    expect(yml.slice(yml.indexOf('  reviewer-logins:'), yml.indexOf('  result:')).replace(/\s+/g, ' ')).toMatch(/logins/);
+    expect(driver).toContain("assert(named.length <= 10 && named.every(login =>");
+    // Both paths that report an id confirm it first.
+    expect(driver).toMatch(/await reconcile\(id\);\n {6}reviewId = await confirmed\(id\);/);
+    expect(driver).toContain("return afterPublication(id, true, reviewId => ({ outcome: doc.outcome, skipped: false, reviewId }), body);");
+    expect(driver).toContain("return afterPublication(standing.id, false, reviewId => ({ outcome: 'skipped', skipped: true, reviewId }), null);");
     expect(driver).toContain('`Reviewed head: ${headSha}`');
     expect(read('engine', 'review-outcome.mjs')).toContain("return { exitCode: 1, annotation: 'error', verdict: 'error', provider: '' };");
     expect(read('engine', 'review-outcome.mjs')).toContain("export const REQUIRED_REVIEW_VERDICTS = Object.freeze(['approved', 'changes-requested', 'skipped']);");

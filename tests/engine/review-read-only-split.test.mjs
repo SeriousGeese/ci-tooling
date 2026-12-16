@@ -1741,15 +1741,17 @@ describe('a failure after the post says the review was posted and what failed', 
     expect(code).toBe(1);
     expect(gh.stored.map((review) => review.id), 'the review is on the pull request').toEqual([100]);
     expect(output).not.toMatch(/review_id=\d/);
-    expect(lines).toEqual(['::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42 and is not withdrawn, but a later step failed: ' +
-      'dismissing the reviews it supersedes, or confirming that it still stands. No review id is reported. GitHub GET repos/o/r/pulls/42/reviews/100: HTTP 404']);
+    // What happened, in order: the post, then the read that failed. Nothing is claimed about the review's present state.
+    expect(lines).toEqual(['::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42. A later request then failed, while this run was ' +
+      'dismissing the reviews it supersedes or confirming that it stands, so no review id is reported: GitHub GET repos/o/r/pulls/42/reviews/100: HTTP 404']);
+    expect(lines.join('\n')).not.toMatch(/is not withdrawn|still stands/);
     expect(lines.join('\n')).not.toContain('PR review not posted');
   });
 
   it('the same during reconciliation, on the re-read and on a dismissal, and for a review that was already there', async () => {
     const reread = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'GET' && ONE(100).test(call.endpoint)) throw NOT_FOUND(); } });
     const first = await step(reread, resultDoc());
-    expect(first.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42 and is not withdrawn/);
+    expect(first.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 100 was posted on PR #42\. A later request then failed/);
     expect(reread.stored.find((review) => review.id === 3).state, 'nothing was dismissed').toBe('CHANGES_REQUESTED');
     const dismissal = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'PUT') throw Object.assign(new Error('GitHub PUT: HTTP 502'), { status: 502 }); } });
     const second = await step(dismissal, resultDoc());
@@ -1757,7 +1759,7 @@ describe('a failure after the post says the review was posted and what failed', 
     const reused = github({ reviews: [block(3, OLD), covers(7)], before: (call) => { if (call.method === 'GET' && ONE(7).test(call.endpoint)) throw NOT_FOUND(); } });
     const third = await step(reused, noPost('already-reviewed'));
     expect(third.code).toBe(1);
-    expect(third.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 7 was already posted on PR #42 and is not withdrawn/);
+    expect(third.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::Review 7 was found already posted, and reused, on PR #42\. A later request then failed.*: HTTP 404$/);
   });
 
   it('a failure before or at the post is still "not posted", and the error keeps its status', async () => {
@@ -1766,5 +1768,87 @@ describe('a failure after the post says the review was posted and what failed', 
     const gh = github({ before: (call) => { if (call.method === 'GET' && ONE(100).test(call.endpoint)) throw NOT_FOUND(); } });
     const failure = await publishTo(gh, resultDoc()).then(() => null, (caught) => caught);
     expect([failure.published, failure.status]).toEqual([100, 404]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Round 5: a file this step cannot write never stops the dismissals, and is reported as what it is
+
+describe('a summary or an output that cannot be written does not interrupt reconciliation', () => {
+  /** A path that cannot be appended to: its parent is a regular file. */
+  const unwritable = (name) => {
+    const file = path.join(dir(name), 'a-file');
+    writeFileSync(file, '');
+    return path.join(file, 'below');
+  };
+  const run = async (gh, doc, files) => {
+    const lines = [];
+    const out = files.GITHUB_OUTPUT ?? path.join(dir('files'), 'out');
+    const env = { ...ENV, ...files, GITHUB_OUTPUT: out, REVIEW_RESULT: JSON.stringify(doc) };
+    const code = await postJob({ env, publish: (options) => publishReview({ ...options, api: gh.api, log: () => {} }), log: (line) => lines.push(line) });
+    return { code, lines, out };
+  };
+  const state = (gh, id) => gh.stored.find((review) => review.id === id).state;
+
+  it('an unwritable summary: the stale block is still dismissed, the id is still reported, and the error names the summary', async () => {
+    const gh = github({ reviews: [block(3, OLD)] });
+    const { code, lines, out } = await run(gh, resultDoc(), { GITHUB_STEP_SUMMARY: unwritable('summary') });
+    expect(state(gh, 3), 'the superseded block is dismissed').toBe('DISMISSED');
+    expect(gh.writes().map((call) => call.method)).toEqual(['POST', 'PUT']);
+    expect(outputs(out)).toEqual({ outcome: 'clean', skipped: 'false', review_id: '100' });
+    expect(code).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^::error title=PR review posted, step summary not written::Review 100 was posted on PR #42\. The reviews it supersedes were dismissed and it was confirmed\. The step summary could not be written: /);
+    expect(lines[0]).not.toMatch(/not posted|not confirmed/);
+    // The error carries the id of the review that was posted.
+    const again = github({ reviews: [block(3, OLD)] });
+    const failure = await publishReview({ env: { ...ENV, GITHUB_STEP_SUMMARY: unwritable('summary') }, api: again.api, result: JSON.stringify(resultDoc()), log: () => {} })
+      .then(() => null, (caught) => caught);
+    expect([failure.stage, failure.published]).toEqual(['summary', 100]);
+  });
+
+  it('the summary is kept when a dismissal fails after the post, and the failure reported is the dismissal', async () => {
+    const summary = path.join(dir('kept'), 'summary.md');
+    const gh = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'PUT') throw Object.assign(new Error('GitHub PUT: HTTP 502'), { status: 502 }); } });
+    const { code, lines } = await run(gh, resultDoc(), { GITHUB_STEP_SUMMARY: summary });
+    expect(code).toBe(1);
+    expect(readFileSync(summary, 'utf8')).toBe(`${gh.stored.find((review) => review.id === 100).body}\n`);
+    expect(lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::.*GitHub PUT: HTTP 502$/);
+    // Both at once: the request's failure is the one reported, and the summary's is added to it.
+    const both = github({ reviews: [block(3, OLD)], before: (call) => { if (call.method === 'PUT') throw Object.assign(new Error('GitHub PUT: HTTP 502'), { status: 502 }); } });
+    const two = await run(both, resultDoc(), { GITHUB_STEP_SUMMARY: unwritable('both') });
+    expect(two.lines[0]).toMatch(/^::error title=PR review posted, publication not confirmed::.*GitHub PUT: HTTP 502 The step summary could not be written: /);
+  });
+
+  it('unwritable outputs: dismissal and confirmation are done and said to be, and the error names the outputs', async () => {
+    const summary = path.join(dir('out-summary'), 'summary.md');
+    const gh = github({ reviews: [block(3, OLD)] });
+    const { code, lines } = await run(gh, resultDoc(), { GITHUB_OUTPUT: unwritable('output'), GITHUB_STEP_SUMMARY: summary });
+    expect(state(gh, 3)).toBe('DISMISSED');
+    expect(code).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^::error title=PR review outputs not written::Review 100 was posted on PR #42\. The reviews it supersedes were dismissed and it was confirmed\. The step outputs \(outcome, skipped, review-id\) could not be written to GITHUB_OUTPUT: /);
+    expect(lines[0]).not.toMatch(/not confirmed|not posted/);
+    expect(readFileSync(summary, 'utf8')).toContain('## PR review: clean');
+    // The same for a reused review, and for a run with nothing to post at all.
+    const reused = github({ reviews: [block(3, OLD), covers(7)] });
+    const second = await run(reused, noPost('already-reviewed'), { GITHUB_OUTPUT: unwritable('output') });
+    expect(state(reused, 3)).toBe('DISMISSED');
+    expect(second.lines[0]).toMatch(/^::error title=PR review outputs not written::Review 7 was found already posted, and reused, on PR #42\. The reviews it supersedes were dismissed and it was confirmed\. The step outputs/);
+    const draft = await run(github(), noPost('draft'), { GITHUB_OUTPUT: unwritable('output') });
+    expect(draft.lines[0]).toMatch(/^::error title=PR review outputs not written::The step outputs \(outcome, skipped, review-id\) could not be written to GITHUB_OUTPUT: /);
+  });
+
+  it('control: writable files, one summary, the outputs, and no error', async () => {
+    const summary = path.join(dir('control'), 'summary.md');
+    const gh = github({ reviews: [block(3, OLD)] });
+    const { code, lines, out } = await run(gh, resultDoc(), { GITHUB_STEP_SUMMARY: summary });
+    expect([code, lines]).toEqual([0, []]);
+    expect(readFileSync(summary, 'utf8')).toBe(`${gh.stored.find((review) => review.id === 100).body}\n`);
+    expect(outputs(out).review_id).toBe('100');
+    // A reused review writes no summary: nothing was posted by this run.
+    const reusedSummary = path.join(dir('control'), 'summary.md');
+    await run(github({ reviews: [covers(7)] }), resultDoc(), { GITHUB_STEP_SUMMARY: reusedSummary });
+    expect(existsSync(reusedSummary)).toBe(false);
   });
 });

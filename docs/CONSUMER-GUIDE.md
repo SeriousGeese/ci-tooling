@@ -536,7 +536,14 @@ Two of them are the run's own results:
 1. the `review-post` job succeeded: not failed, and not skipped;
 2. its `review-id` output is not empty.
 
-In a step of your gate they are two assertions:
+Your gate job has two properties of its own. It runs whatever happened to the
+jobs before it, with `if: always()` on the job or an equivalent: a required
+job that is skipped because a dependency failed or was skipped counts as
+passing, as said above. And it names every job whose results it reads in its
+`needs`: `review-post` for these two, and `review` as well for the `result`
+that check 4 below reads.
+
+In a step of that job they are two assertions:
 
 ```yaml
         # A fragment for a step inside your own gate job. It is not a gate.
@@ -561,16 +568,22 @@ moment it decides:
    were reviewed.** Read the pull request; compare its head and base commits
    with the review in the next check.
 4. **The review `review-id` names is the covering review.** Read that one
-   review and require every part: its author is the publisher's login (the
-   one in `reviewer-logins`, or the workflow's own); its state is `COMMENTED`;
+   review and require every part: its author is one of the reviewer's logins
+   (every login in `reviewer-logins`, or the workflow's own when that input
+   is empty); its state is `COMMENTED`;
    GitHub records it against the pull request's current head commit; its
    first line is the marker; the marker's `base=` field is the pull request's
    current base commit; and the marker's `hunks=` digest is the `hunkHash`
    of the review job's `result`.
-5. **No review by that login stands in `CHANGES_REQUESTED` with the marker as
-   its first line.** Read the pull request's reviews to the last page: a
-   pull request can have more reviews than one page holds, and a block on a
-   page that was not read is still a block.
+5. **No review by any of the reviewer's logins stands in `CHANGES_REQUESTED`
+   with a marker as its first line.** Every login, not only the author of
+   the review in check 4: `reviewer-logins` makes several logins one
+   reviewer, so a block posted under one of them stands while a clean review
+   under another is named. Any marker, with or without a `base=` field, and
+   whatever head, base or hunks it records: a block for another snapshot is
+   still a block until it is dismissed. Read the pull request's reviews to
+   the last page: a pull request can have more reviews than one page holds,
+   and a block on a page that was not read is still a block.
 
 `review-id` is evidence, not a guarantee. It is not empty exactly when the
 post job's last two reads, one of the pull request and then one of the review,

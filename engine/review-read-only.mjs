@@ -2146,9 +2146,19 @@ export async function publishReview({ env = process.env, api, result, log = mess
   // The document is judged before a token is even looked at: a refused one costs no request.
   const doc = parseResult(result);
   assert(doc.repository === context.repository && doc.pr === context.pr, 'The review result is for another pull request');
-  const finish = (facts) => {
+  const reason = failure => String(/** @type {Error} */ (failure)?.message ?? failure);
+  /**
+   * Write the step outputs. A failure to write them is its own kind of failure (`stage: 'output'`):
+   * everything before it was done, and `done` says what that was.
+   */
+  const finish = (facts, done = '') => {
     if (env.GITHUB_OUTPUT) {
-      writeFileSync(env.GITHUB_OUTPUT, `outcome=${facts.outcome}\nskipped=${facts.skipped ? 'true' : 'false'}\nreview_id=${facts.reviewId ?? ''}\n`, { flag: 'a' });
+      try {
+        writeFileSync(env.GITHUB_OUTPUT, `outcome=${facts.outcome}\nskipped=${facts.skipped ? 'true' : 'false'}\nreview_id=${facts.reviewId ?? ''}\n`, { flag: 'a' });
+      } catch (failure) {
+        throw Object.assign(new Error(`${done}The step outputs (outcome, skipped, review-id) could not be written to GITHUB_OUTPUT: ${reason(failure)}`),
+          { stage: 'output', published: facts.reviewId ?? undefined, cause: failure });
+      }
     }
     return facts;
   };
@@ -2224,29 +2234,53 @@ export async function publishReview({ env = process.env, api, result, log = mess
     return null;
   };
   /**
-   * The steps that follow a review that is already on the pull request: the dismissals and the
-   * last look. A failure here is not a failure to post, and must not read as one: the error says
-   * the review is there and which later step failed, and carries `published` for the step's title.
-   * @template T @param {number} id @param {boolean} postedNow @param {() => Promise<T>} steps
+   * Everything that follows a review that is on the pull request, in an order no local failure
+   * can change: the dismissals and the last look first, always; then the step summary, written
+   * even when those failed; then the outputs. A failure here is not a failure to post and must
+   * not read as one. Each error says what happened to the review and what failed after it, and
+   * carries `published` (the review's id) and `stage`: 'github' for a request to GitHub,
+   * 'summary' and 'output' for the two files.
+   * @param {number} id @param {boolean} postedNow
+   * @param {(reviewId: number | null) => { outcome: string, skipped: boolean, reviewId: number | null }} facts
+   * @param {string | null} summary the step summary to append, or null for none
    */
-  const afterPublication = async (id, postedNow, steps) => {
+  const afterPublication = async (id, postedNow, facts, summary) => {
+    const was = `Review ${id} ${postedNow ? 'was posted' : 'was found already posted, and reused,'} on PR #${context.pr}.`;
+    /** @type {number | null} */
+    let reviewId = null;
+    /** @type {unknown} */
+    let failed = null;
     try {
-      return await steps();
+      await reconcile(id);
+      reviewId = await confirmed(id);
     } catch (failure) {
-      const why = String(/** @type {Error} */ (failure)?.message ?? failure);
-      throw Object.assign(new Error(`Review ${id} ${postedNow ? 'was posted' : 'was already posted'} on PR #${context.pr} and is not withdrawn, but a later step ` +
-        `failed: dismissing the reviews it supersedes, or confirming that it still stands. No review id is reported. ${why}`),
-      { published: id, status: /** @type {ReviewFailure} */ (failure)?.status, cause: failure });
+      failed = failure;
     }
+    /** @type {unknown} */
+    let summaryFailed = null;
+    if (summary !== null && env.GITHUB_STEP_SUMMARY) {
+      try {
+        writeFileSync(env.GITHUB_STEP_SUMMARY, `${summary}\n`, { flag: 'a' });
+      } catch (failure) {
+        summaryFailed = failure;
+      }
+    }
+    const unwritten = summaryFailed ? `The step summary could not be written: ${reason(summaryFailed)}` : '';
+    if (failed) {
+      throw Object.assign(new Error(`${was} A later request then failed, while this run was dismissing the reviews it supersedes or confirming that it stands, ` +
+        `so no review id is reported: ${reason(failed)}${unwritten ? ` ${unwritten}` : ''}`),
+      { stage: 'github', published: id, status: /** @type {ReviewFailure} */ (failed)?.status, cause: failed });
+    }
+    const done = `${was} The reviews it supersedes were dismissed and it was confirmed. `;
+    const written = finish(facts(reviewId), done);
+    if (summaryFailed) throw Object.assign(new Error(`${done}${unwritten}`), { stage: 'summary', published: id, cause: summaryFailed });
+    return written;
   };
   if (standing) {
     // This snapshot's review is already there. Posting again would double it; stopping here would
     // leave the blocks it superseded standing if the run that posted it failed before dismissing them.
     log(`Nothing posted: the newest review on PR #${context.pr} (review ${standing.id}) already read hunks ${doc.hunkHash} of this head, against this base.`);
-    return afterPublication(standing.id, false, async () => {
-      await reconcile(standing.id);
-      return nothing(await confirmed(standing.id));
-    });
+    return afterPublication(standing.id, false, reviewId => ({ outcome: 'skipped', skipped: true, reviewId }), null);
   }
   if (doc.action === 'none') {
     log('Nothing to post: the review was skipped, and the review it was skipped for no longer stands.');
@@ -2283,12 +2317,8 @@ export async function publishReview({ env = process.env, api, result, log = mess
   assert(Number.isSafeInteger(posted?.id), 'GitHub did not return the posted review');
   const id = posted.id;
   log(`Posted ${event} review ${id} on PR #${context.pr} head ${doc.headSha}: ${doc.outcome}.`);
-  if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `${body}\n`, { flag: 'a' });
-  return afterPublication(id, true, async () => {
-    // The new review stands; now, and only now, the stale blocks go.
-    await reconcile(id);
-    return finish({ outcome: doc.outcome, skipped: false, reviewId: await confirmed(id) });
-  });
+  // The new review stands; now, and only now, the stale blocks go.
+  return afterPublication(id, true, reviewId => ({ outcome: doc.outcome, skipped: false, reviewId }), body);
 }
 
 /**
@@ -2416,8 +2446,10 @@ export async function postJob({ env = process.env, publish = publishReview, log 
     await publish({ env, result: readResultInput(env) });
     return 0;
   } catch (error) {
-    // A failure after the review was posted is a failure to finish or confirm, and is titled so.
-    const title = /** @type {{ published?: number }} */ (error)?.published ? 'PR review posted, publication not confirmed' : 'PR review not posted';
+    // A failure after the review was posted is titled by what failed, never as a failure to post.
+    const { stage, published } = /** @type {{ stage?: string, published?: number }} */ (error ?? {});
+    const title = stage === 'output' ? 'PR review outputs not written' : stage === 'summary' ? 'PR review posted, step summary not written'
+      : published ? 'PR review posted, publication not confirmed' : 'PR review not posted';
     log(`::error title=${title}::${String(/** @type {Error} */ (error)?.message ?? error).replace(/[\r\n]+/g, ' ').slice(0, 1500)}`);
     return 1;
   }
