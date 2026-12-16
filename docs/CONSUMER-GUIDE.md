@@ -431,6 +431,73 @@ GitHub's hosted Ubuntu runners have. Neither job needs a checkout.
 and a write token together (in separate steps: the post step is never bound the
 key). Use it only where two jobs are not worth their cost to you.
 
+### Trust model
+
+Read this before you make the review required. The two jobs separate the
+provider key from the write token. They do not make the review trustworthy
+against someone who can change the workflow that runs it.
+
+**Which pull requests are supported.** Pull requests from branches of the
+calling repository, opened by people who already have write access to it. On a
+`pull_request` event the workflow file is taken from the pull request, so such
+a pull request can edit the calling workflow. It can replace this action with
+anything, or add a step that reads the provider key or uses the write token.
+This action cannot defend against that, because it would not be the code that
+runs. The defence is yours: who may push to the repository, and a required
+human review of every change under `.github/workflows/`, for example through
+code owners and a rule that requires their approval.
+
+**Pull requests from forks.** GitHub withholds secrets from them and gives
+their jobs a read-only token. The review half then has no provider key, which
+it treats as a misconfiguration and not as an outage: the `review` job fails
+with `verdict: error`, whatever `required` says. The post job does not run,
+and could not write if it did. Nothing is posted and nothing is dismissed.
+Pull requests opened by Dependabot are handled by GitHub the same way. If you
+need reviews on fork pull requests, this action as documented here does not
+provide them.
+
+**What the post half guarantees.** It bounds three things, whatever document it
+is handed:
+
+- *Where it writes:* the one pull request named by its own `pr-number`, and
+  only while the head and base it reads again before each write are the ones
+  the document names.
+- *What it posts:* one review, as COMMENT or REQUEST_CHANGES, with a body it
+  renders itself. It cannot approve, and a document with nothing to post can
+  never post.
+- *What it dismisses:* this reviewer's own REQUEST_CHANGES on an earlier
+  commit, and only once a review of the current head stands.
+
+**What it does not guarantee.** It does not prove the verdict is honest. The
+document is the review half's word. A review half that was subverted can
+fabricate findings, block a pull request, report a clean review, choose a skip,
+or put arbitrary text into the review, within the bounds above. Splitting the
+jobs does not change that: it is the same trust as running the review and the
+post in one job. What the split buys is narrower: the job that talks to the
+model holds no token that can write, and the job that writes holds no key.
+
+**A document with nothing to post says why.** The post half refuses one that
+does not carry a `reason` from the four the review half has (`not-open`,
+`draft`, `already-reviewed`, `provider-unavailable`) and the head and base it
+was decided for. Only `already-reviewed` lets it write anything, namely the
+dismissals an interrupted run left, and only after the head and base match the
+live pull request; otherwise it posts nothing, dismisses nothing and says so in
+a notice. This stops a skip from being replayed against another head. It does
+not stop a subverted review half from choosing to skip.
+
+**What a gate must check.** A gate that requires the review must not pass
+merely because no review blocks. A pull request that was never reviewed has no
+blocking review either. Require positive evidence for the current head: a
+review by this reviewer, in the state `COMMENTED`, whose marker is its first
+line and whose `Reviewed head:` line names the current head commit; or, in
+the same workflow run, the `review` job succeeded with a `verdict` of
+`approved`, `changes-requested` or `skipped` and the post job succeeded. Then
+also require that no marker review stands in `CHANGES_REQUESTED`. The second
+form is the one that holds after a rebase that changes no hunk: that head is
+not reviewed again, so the standing review names the earlier head. It rests on
+the run's own outputs, which are only as trustworthy as the workflow that
+produced them (see "What you may trust from its outputs").
+
 ### Your own prompt
 
 The built-in prompt is generic and names no product. To review against your own
@@ -501,7 +568,8 @@ gate has to read the pull request's reviews and fail while a review that
 starts with the marker line (`<!-- seriousgeese-pr-review:v2 ...`), from the
 reviewer's login, is in the state `CHANGES_REQUESTED`. The marker counts only
 as the exact first line of the body; the action itself ignores one quoted
-anywhere else, and so should the gate.
+anywhere else, and so should the gate. That is half of a gate: the other half,
+evidence that the current head was reviewed at all, is under "Trust model".
 
 **Which reviews it dismisses.** Only its own: a review from one of the
 reviewer's logins, whose first line is the marker, in the state
@@ -516,7 +584,9 @@ maintainer to dismiss.
 
 One document: the `result` output. It names the repository, the pull request,
 and the head and base commits that were reviewed, and holds the reviewer's summary and
-findings as data. It holds no rendered text, no review event and no token.
+findings as data. It holds no rendered text, no review event and no token. When
+there is nothing to post it holds the reason instead, with the same head and
+base.
 
 The post half does not trust its shape. Before it sends anything it checks every
 field against the same bounds the review half applies and refuses unknown
@@ -546,9 +616,8 @@ differ.
 - **`verdict` is decided before anything is posted.** It is an output of the
   review half, so it says what the reviewer concluded, not what is on the pull
   request. A paid answer gives `approved` even if the post job then skips (the
-  head moved) or fails. A gate must require all three: the review job
-  succeeded, the post job succeeded, and no marker review stands in
-  `CHANGES_REQUESTED`.
+  head moved) or fails. What a gate has to require is in "Trust model" above,
+  under "What a gate must check".
 - **An empty `verdict` is not a pass.** The review step always writes one of
   the six values in the table above. A gate that used to accept an empty value
   from an older driver must stop: empty now means the step did not finish.

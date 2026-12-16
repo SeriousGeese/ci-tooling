@@ -271,7 +271,7 @@ describe('actions/pr-review-read-only: the CI self-test', () => {
     // The refused document is the passing one with ONE field added, so it can only be refused for
     // that field: a check for unknown fields that stopped working would let it through.
     const [control, refused] = uses.map((use) => use[2]);
-    expect(control.endsWith('"action":"none","outcome":"skipped"}')).toBe(true);
+    expect(control.endsWith(`"action":"none","outcome":"skipped","reason":"draft","headSha":"${'a'.repeat(40)}","baseSha":"${'b'.repeat(40)}"}`)).toBe(true);
     expect(refused).toBe(`${control.slice(0, -1)},"event":"APPROVE"}`);
     // Both, run as the action runs them, with no network, git or token.
     const post = (result: string) => spawnSync(process.execPath, [path.join(repoRoot, 'engine', 'review-read-only.mjs'), 'post'], { encoding: 'utf8',
@@ -387,13 +387,65 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     ]) expect(flat, claim).toContain(claim);
   });
 
+  it('has a trust model, near the example, that says what is supported and what the split does not prove', () => {
+    const at = section.indexOf('### Trust model');
+    expect(at).toBeGreaterThan(section.indexOf('### Adopting it: two jobs'));
+    expect(at).toBeLessThan(section.indexOf('### Your own prompt'));
+    const model = section.slice(at, section.indexOf('\n### ', at + 1)).replace(/\s+/g, ' ');
+    const points: Record<string, string[]> = {
+      // 1. Same-repository pull requests are supported, and can replace the action: the defence is the caller's.
+      supported: [
+        'Pull requests from branches of the calling repository, opened by people who already have write access to it.',
+        'such a pull request can edit the calling workflow',
+        'It can replace this action with anything, or add a step that reads the provider key or uses the write token.',
+        'This action cannot defend against that',
+        'who may push to the repository, and a required human review of every change under `.github/workflows/`, for example through code owners',
+      ],
+      // 2. Fork pull requests get no secrets and a read-only token: what the action then does.
+      forks: [
+        'GitHub withholds secrets from them and gives their jobs a read-only token.',
+        'the `review` job fails with `verdict: error`, whatever `required` says',
+        'The post job does not run, and could not write if it did.',
+        'Nothing is posted and nothing is dismissed.',
+      ],
+      // 3. What the post half bounds, and what it does not prove.
+      guarantee: [
+        '*Where it writes:* the one pull request named by its own `pr-number`',
+        'the head and base it reads again before each write',
+        '*What it posts:* one review, as COMMENT or REQUEST_CHANGES, with a body it renders itself.',
+        '*What it dismisses:* this reviewer\'s own REQUEST_CHANGES on an earlier commit',
+        'It does not prove the verdict is honest.',
+        'can fabricate findings, block a pull request, report a clean review, choose a skip, or put arbitrary text into the review',
+        'it is the same trust as running the review and the post in one job',
+      ],
+      // 4. A gate needs evidence that the current head was reviewed, not only the absence of a block.
+      gate: [
+        'A gate that requires the review must not pass merely because no review blocks.',
+        'A pull request that was never reviewed has no blocking review either.',
+        'whose `Reviewed head:` line names the current head commit',
+        'the `review` job succeeded with a `verdict` of `approved`, `changes-requested` or `skipped` and the post job succeeded',
+        'Then also require that no marker review stands in `CHANGES_REQUESTED`.',
+      ],
+    };
+    for (const [point, claims] of Object.entries(points)) for (const claim of claims) expect(model, `${point}: ${claim}`).toContain(claim);
+    // It names no trigger the design does not use as a way out.
+    expect(model).not.toMatch(/pull_request_target|workflow_run/);
+    // What it says of the code is what the code does.
+    expect(driver).toContain("export const NO_POST_REASONS = Object.freeze(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);");
+    for (const reason of ['not-open', 'draft', 'already-reviewed', 'provider-unavailable']) expect(model, reason).toContain(`\`${reason}\``);
+    expect(driver).toContain('`Reviewed head: ${headSha}`');
+    expect(read('engine', 'review-outcome.mjs')).toContain("return { exitCode: 1, annotation: 'error', verdict: 'error', provider: '' };");
+    expect(read('engine', 'review-outcome.mjs')).toContain("export const REQUIRED_REVIEW_VERDICTS = Object.freeze(['approved', 'changes-requested', 'skipped']);");
+  });
+
   it('has migration notes: the verdict is decided before the post, an empty one is no pass, the prompt is generic', () => {
     const at = section.indexOf('### Moving from a driver of your own');
     expect(at).toBeGreaterThan(-1);
     const notes = section.slice(at, section.indexOf('\n### ', at + 1)).replace(/\s+/g, ' ');
     for (const claim of [
       '`verdict` is decided before anything is posted',
-      'A gate must require all three: the review job succeeded, the post job succeeded, and no marker review stands in `CHANGES_REQUESTED`',
+      // The gate's rule is stated once, in the trust model, and pointed at from here.
+      'What a gate has to require is in "Trust model" above, under "What a gate must check".',
       'An empty `verdict` is not a pass',
       'nothing about review receipts',
       '`REVIEW_ENGINE` and `REVIEW_BASH` in the job\'s environment select nothing',

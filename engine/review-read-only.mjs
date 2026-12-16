@@ -1812,8 +1812,26 @@ export const MAX_RESULT_BYTES = 4_000_000;
 export const MAX_RESULT_OUTPUT_BYTES = 100_000;
 /** The most characters of a NO_RETRY refusal a document carries. */
 export const MAX_RESULT_ERROR = 1500;
-/** Why a document with nothing to post has nothing to post. */
+/** The outcomes of a document with nothing to post: a skip, or the class of a provider outage. */
 export const NOTHING_TO_POST = Object.freeze(['skipped', ...PROVIDER_FAILURES]);
+/**
+ * WHY a document has nothing to post. These are all the reasons the review half has, and the post
+ * half accepts no other:
+ *
+ *   not-open              the pull request is closed or merged
+ *   draft                 the pull request is a draft
+ *   already-reviewed      the newest review of this reviewer already read these hunks and stands
+ *   provider-unavailable  the provider could not answer a review that is not required
+ *
+ * Only `already-reviewed` lets the post half write anything (the dismissals an interrupted run
+ * left), and only after it matched the document's head and base against the live pull request.
+ */
+export const NO_POST_REASONS = Object.freeze(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);
+const NO_POST_TEXT = Object.freeze({
+  'not-open': 'the pull request was not open',
+  draft: 'the pull request was a draft',
+  'already-reviewed': 'the newest review already read these hunks',
+});
 
 const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 /** Exactly these keys: all of `required`, and nothing outside `required` and `optional`. */
@@ -1829,16 +1847,17 @@ const boundedText = (value, what, max) => {
 };
 
 /**
- * The document of a review with nothing to post: a skip, or a provider outage on a review that is
- * not required. A skip made because the newest review already read these hunks also says which
- * snapshot that was (`covered`: headSha, baseSha, hunkHash), so the post half can finish the
- * dismissals an earlier, interrupted run of it left undone. It still posts nothing.
- * @param {{ repository: string, pr: number }} context @param {string} outcome
- * @param {{ headSha: string, baseSha: string, hunkHash: string }} [covered]
+ * The document of a review with nothing to post. It always says WHY (`reason`, one of
+ * NO_POST_REASONS) and which head and base of the pull request that was decided for. Its outcome is
+ * `skipped`, or for `provider-unavailable` the class of the outage (`outcome`). A skip for hunks
+ * already read also carries their hash, so the post half can finish the dismissals an earlier,
+ * interrupted run of it left undone. No such document can ever post.
+ * @param {{ repository: string, pr: number }} context @param {string} reason
+ * @param {{ headSha: string, baseSha: string, hunkHash?: string, outcome?: string }} facts
  */
-export function nothingToPost({ repository, pr }, outcome, covered) {
-  return { schema: RESULT_SCHEMA, repository, pr, action: 'none', outcome,
-    ...(covered ? { headSha: covered.headSha, baseSha: covered.baseSha, hunkHash: covered.hunkHash } : {}) };
+export function nothingToPost({ repository, pr }, reason, { headSha, baseSha, hunkHash, outcome = 'skipped' }) {
+  return { schema: RESULT_SCHEMA, repository, pr, action: 'none', outcome, reason, headSha, baseSha,
+    ...(reason === 'already-reviewed' ? { hunkHash } : {}) };
 }
 
 /**
@@ -1868,20 +1887,27 @@ export function parseResult(text) {
   requireValue(typeof doc.repository === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(doc.repository), 'The review result names no repository');
   requireValue(Number.isSafeInteger(doc.pr) && doc.pr > 0, 'The review result names no pull request');
   const identity = { schema: RESULT_SCHEMA, repository: doc.repository, pr: doc.pr };
-  const snapshot = () => {
+  const commits = () => {
     requireValue(typeof doc.headSha === 'string' && SHA.test(doc.headSha), 'The review result names no head commit');
     requireValue(typeof doc.baseSha === 'string' && SHA.test(doc.baseSha), 'The review result names no base commit');
+    return { headSha: doc.headSha, baseSha: doc.baseSha };
+  };
+  const snapshot = () => {
+    const named = commits();
     requireValue(typeof doc.hunkHash === 'string' && /^[a-f0-9]{64}$/.test(doc.hunkHash), 'The review result carries no reviewed-hunk hash');
-    return { headSha: doc.headSha, baseSha: doc.baseSha, hunkHash: doc.hunkHash };
+    return { ...named, hunkHash: doc.hunkHash };
   };
   if (doc.action === 'none') {
-    const covered = ['headSha', 'baseSha', 'hunkHash'];
-    exactKeys(doc, 'The review result', ['schema', 'repository', 'pr', 'action', 'outcome'], covered);
+    // "Nothing to post" is a claim like any other: it must say why, from the reasons the review
+    // half has, and for which head and base. A bare skip is refused.
+    requireValue(typeof doc.reason === 'string' && NO_POST_REASONS.includes(doc.reason), 'The review result does not say why there is nothing to post');
+    const covered = doc.reason === 'already-reviewed';
+    const named = covered ? snapshot() : commits();
+    exactKeys(doc, 'The review result', ['schema', 'repository', 'pr', 'action', 'outcome', 'reason', 'headSha', 'baseSha', ...(covered ? ['hunkHash'] : [])]);
     requireValue(NOTHING_TO_POST.includes(doc.outcome), 'The review result has an unknown outcome');
-    if (!covered.some(key => Object.hasOwn(doc, key))) return { ...identity, action: 'none', outcome: doc.outcome };
-    // The snapshot a skip names is all three facts or none, and only a skip names one.
-    requireValue(doc.outcome === 'skipped', 'The review result names a snapshot beside an outcome that has none');
-    return { ...identity, action: 'none', outcome: doc.outcome, ...snapshot() };
+    // An outage is the one reason with a class for an outcome; every other reason is a skip.
+    requireValue((doc.reason === 'provider-unavailable') === (doc.outcome !== 'skipped'), 'The review result has an outcome its reason does not imply');
+    return { ...identity, action: 'none', outcome: doc.outcome, reason: doc.reason, ...named };
   }
   requireValue(doc.action === 'post', 'The review result has an unknown action');
   const posted = { ...identity, action: 'post', ...snapshot() };
@@ -1955,9 +1981,10 @@ export async function produceReview({ env = process.env, api = githubApi(env.GH_
   const pr = /** @type {LivePr} */ (await read(`${prefix}/pulls/${context.pr}`));
   assert(pr.number === context.pr && pr.base?.repo?.full_name === context.repository, 'Live PR identity mismatch');
   assert(SHA.test(pr.head.sha) && SHA.test(pr.base.sha), 'Invalid snapshot SHA');
+  const commits = { headSha: pr.head.sha, baseSha: pr.base.sha };
   if (pr.state !== 'open' || pr.draft) {
     log(`PR #${context.pr} is ${pr.state}${pr.draft ? ' (draft)' : ''}: nothing to review.`);
-    return nothingToPost(context, 'skipped');
+    return nothingToPost(context, pr.state !== 'open' ? 'not-open' : 'draft', commits);
   }
   const prior = markerReviews(await listAll(read, `${prefix}/pulls/${context.pr}/reviews`), logins);
   const reviewedHead = previousReviewedHead(prior);
@@ -1986,17 +2013,16 @@ export async function produceReview({ env = process.env, api = githubApi(env.GH_
         `${failure.stderr ? `: ${String(failure.stderr).trim().slice(-400)}` : ''}` :
         `Review did not complete: ${boundedReason(String(failure.message))}`;
   }
-  if (result?.skipped) {
-    return nothingToPost(context, 'skipped', typeof result.hunkHash === 'string' && /^[a-f0-9]{64}$/.test(result.hunkHash)
-      ? { headSha: pr.head.sha, baseSha: pr.base.sha, hunkHash: result.hunkHash } : undefined);
-  }
+  // The snapshot skips for one reason only: shouldReview said the newest review read these hunks.
+  if (result?.skipped) return nothingToPost(context, 'already-reviewed', { ...commits, hunkHash: result.hunkHash });
   if (!error && !paidTier(/** @type {ReviewResult} */ (result).model)) {
     error = unadmittedTierReason(/** @type {ReviewResult} */ (result).model);
     providerOutcome = classifyUnadmittedTier(/** @type {ReviewResult} */ (result).model);
   }
   // A failure of the REVIEWER is not a statement about the PR: nothing is posted. The entry point
   // decides the exit from the provider class (review-outcome.mjs).
-  if (error && !permanentReason(error)) throw Object.assign(new Error(error), { code: 'REVIEW_FAILED', providerOutcome });
+  // The failure names the head and base it was for, so a no-post document made from it can too.
+  if (error && !permanentReason(error)) throw Object.assign(new Error(error), { code: 'REVIEW_FAILED', providerOutcome, commits });
   // A refusal before the snapshot computed a hash (a path that cannot be named, a submodule) still
   // gets a marker: one derived from the head, so the same head is not refused again on a re-run.
   const hash = result?.hunkHash ?? refusalHash ?? hunkHash(`unreviewed:${pr.head.sha}`);
@@ -2053,8 +2079,10 @@ export async function publishReview({ env = process.env, api, result, log = mess
     return facts;
   };
   const nothing = (reviewId = null) => finish({ outcome: 'skipped', skipped: true, reviewId });
-  if (doc.action === 'none' && !doc.headSha) {
-    log(doc.outcome === 'skipped' ? 'Nothing to post: the review was skipped.' : `Nothing to post: ${describeClass(doc.outcome)}.`);
+  // Three of the four reasons leave nothing this half could write, whatever the pull request is
+  // now: it posts nothing, dismisses nothing and asks GitHub nothing.
+  if (doc.action === 'none' && doc.reason !== 'already-reviewed') {
+    log(`Nothing to post for head ${doc.headSha}: ${doc.reason === 'provider-unavailable' ? describeClass(doc.outcome) : NO_POST_TEXT[doc.reason]}.`);
     return nothing();
   }
   const client = api ?? githubApi(env.GH_TOKEN);
@@ -2070,7 +2098,9 @@ export async function publishReview({ env = process.env, api, result, log = mess
   };
   const first = await moved();
   if (first) {
-    log(`PR #${context.pr} ${first}: nothing posted for the reviewed snapshot.`);
+    log(doc.action === 'none'
+      ? `::notice title=Skip not acted on::PR #${context.pr} ${first}. The skip was decided for head ${doc.headSha} on base ${doc.baseSha}; nothing was posted and nothing dismissed.`
+      : `PR #${context.pr} ${first}: nothing posted for the reviewed snapshot.`);
     return nothing();
   }
   const prior = markerReviews(await listAll(client, `${prefix}/pulls/${context.pr}/reviews`), reviewerLogins(env));
@@ -2188,11 +2218,14 @@ export async function finishJob({ env = process.env, run = () => runReview({ env
   let outcome;
   let message = '';
   let result;
+  /** The head and base a failed review was for, when it got far enough to know them. */
+  let commits;
   try {
     const ran = await run();
     outcome = ran.outcome;
     result = ran.result;
   } catch (error) {
+    commits = /** @type {{ commits?: { headSha: string, baseSha: string } }} */ (error ?? {}).commits;
     // Only an outage class may come through a thrown failure: anything else (a `clean` a bug put
     // there, null for a misconfiguration) is unknown, and red.
     const thrown = /** @type {{ providerOutcome?: unknown }} */ (error ?? {}).providerOutcome;
@@ -2200,7 +2233,11 @@ export async function finishJob({ env = process.env, run = () => runReview({ env
     message = String(/** @type {Error} */ (error)?.message ?? error);
   }
   const disposition = reviewDisposition({ required, outcome });
-  if (emitResult && disposition.exitCode === 0) writeResult(env, result ?? nothingToPost(reviewContext(env), outcome), log);
+  if (emitResult && disposition.exitCode === 0) {
+    // A provider failure always follows the read of the pull request, so its head and base are
+    // known. Without them there is no document to write, and writeResult refuses the attempt.
+    writeResult(env, result ?? nothingToPost(reviewContext(env), 'provider-unavailable', { headSha: commits?.headSha, baseSha: commits?.baseSha, outcome }), log);
+  }
   if (env.GITHUB_OUTPUT) {
     writeFileSync(env.GITHUB_OUTPUT, `verdict=${disposition.verdict}\nprovider=${disposition.provider}\n` +
       `provider_class=${disposition.provider === 'refused' ? outcome : ''}\n`, { flag: 'a' });

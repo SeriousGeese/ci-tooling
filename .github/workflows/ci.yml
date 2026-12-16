@@ -105,7 +105,7 @@ jobs:
       # inputs reach the script and the outputs reach a later step.
       #
       # It runs the post half on a document that says there is nothing to
-      # post. That path makes no request, so it needs no provider key and no
+      # post, because the pull request was a draft. That path makes no request, so it needs no provider key and no
       # token beyond this job's own read-only one. The review half is not run
       # here: it needs a provider key and a pull request to read.
       - id: review-nothing
@@ -113,7 +113,7 @@ jobs:
         with:
           mode: post
           pr-number: '1'
-          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped"}'
+          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped","reason":"draft","headSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
 
       # The same half on a document it must refuse: the document above, which
       # passes, with one field no document may carry. Nothing else about it is
@@ -125,7 +125,7 @@ jobs:
         with:
           mode: post
           pr-number: '1'
-          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped","event":"APPROVE"}'
+          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped","reason":"draft","headSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event":"APPROVE"}'
 
       - name: Check the read-only review's post half
         env:

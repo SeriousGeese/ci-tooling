@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import {
-  BODY_LIMIT, BODY_SHORTENED, BOT_LOGINS, DEFAULT_PROMPT_FILE, FINDINGS_SCHEMA, MAX_PROMPT_BYTES, MAX_RESULT_BYTES, MAX_RESULT_OUTPUT_BYTES, NO_RETRY,
+  BODY_LIMIT, BODY_SHORTENED, BOT_LOGINS, DEFAULT_PROMPT_FILE, FINDINGS_SCHEMA, MAX_PROMPT_BYTES, NO_POST_REASONS, MAX_RESULT_BYTES, MAX_RESULT_OUTPUT_BYTES, NO_RETRY,
   RESULT_SCHEMA, baseAssetExtensions, finishJob, generatedRules, githubApi, hunkHash, inlineComments, markerReviews, mergePartAnswers, normalizeFindings,
   nothingToPost, paidTier, parseMarker, parseResult, postJob, previousFindings, produceReview, promptFile, publishReview, readResultInput,
   renderReviewBody, reviewMarker, reviewSnapshot, reviewerLogins, runReview, staleRequests, writeResult,
@@ -53,6 +53,8 @@ function resultDoc(over = {}) {
   for (const key of Object.keys(doc)) if (doc[key] === undefined) delete doc[key];
   return doc;
 }
+/** A document with nothing to post, for `reason`, as the review half writes it for this pull request. */
+const noPost = (reason, over = {}) => nothingToPost({ repository: 'o/r', pr: 42 }, reason, { headSha: HEAD, baseSha: BASE, hunkHash: HASH, ...over });
 const refusalDoc = (over = {}) => resultDoc({ outcome: 'unreviewed', error: `Review did not complete: too big; ${NO_RETRY}`, summary: undefined,
   findings: undefined, reducedModes: undefined, model: undefined, ...over });
 
@@ -147,16 +149,16 @@ describe('the review half only reads GitHub', () => {
   });
 
   it('skips with nothing to post: a draft, a closed PR, hunks the newest review already read', async () => {
-    for (const options of [{ draft: true }, { state: 'closed' }]) {
+    for (const [options, reason] of [[{ draft: true }, 'draft'], [{ state: 'closed' }, 'not-open'], [{ state: 'closed', draft: true }, 'not-open']]) {
       const gh = github(options);
       const doc = await produceReview({ env: ENV, api: gh.api, review: () => { throw new Error('the model must not be asked'); }, log: () => {} });
-      expect(doc).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped' });
+      expect(doc).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', reason, headSha: HEAD, baseSha: BASE });
       expect(gh.calls).toHaveLength(1);
     }
     const prior = { id: 3, state: 'COMMENTED', user: BOT, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) };
     const same = github({ reviews: [prior] });
     expect(await produceReview({ env: ENV, api: same.api, review: answered(), log: () => {} }))
-      .toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
+      .toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', reason: 'already-reviewed', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
   });
 });
 
@@ -373,7 +375,8 @@ describe('the result document is checked field by field before the post half use
     expect(parsed.findings.map((finding) => finding.required)).toEqual([true, false]);
     expect(parsed.outcome).toBe('findings');
     expect(parse(refusalDoc()).outcome).toBe('unreviewed');
-    expect(parse(nothingToPost({ repository: 'o/r', pr: 42 }, 'refused'))).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'refused' });
+    expect(parse(noPost('provider-unavailable', { outcome: 'refused' })))
+      .toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'refused', reason: 'provider-unavailable', headSha: HEAD, baseSha: BASE });
   });
 
   const finding = (over) => resultDoc({ outcome: 'findings', findings: [{ ...blocking, ...over }] });
@@ -425,8 +428,8 @@ describe('the result document is checked field by field before the post half use
     ['a refusal beside a summary', { ...refusalDoc(), summary: 'x' }],
     ['a refusal called clean', refusalDoc({ outcome: 'clean' })],
     ['a refusal over the bound', refusalDoc({ error: `${'x'.repeat(1600)} ${NO_RETRY}` })],
-    ['nothing to post, with an outcome nobody knows', { ...nothingToPost({ repository: 'o/r', pr: 42 }, 'approved') }],
-    ['nothing to post, with a body beside it', { ...nothingToPost({ repository: 'o/r', pr: 42 }, 'skipped'), body: 'x' }],
+    ['nothing to post, with an outcome nobody knows', noPost('draft', { outcome: 'approved' })],
+    ['nothing to post, with a body beside it', { ...noPost('draft'), body: 'x' }],
   ];
   for (const [name, doc] of cases) {
     it(`refuses ${name}`, () => {
@@ -497,9 +500,9 @@ describe('the post half publishes one validated document, and nothing else', () 
       expect(await publish(gh, resultDoc({ outcome: 'findings', findings: [blocking] }))).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
       expect(gh.writes()).toEqual([]);
     }
-    for (const outcome of ['skipped', 'refused', 'timeout']) {
+    for (const doc of [noPost('draft'), noPost('not-open'), noPost('provider-unavailable', { outcome: 'refused' }), noPost('provider-unavailable', { outcome: 'timeout' })]) {
       const gh = github();
-      expect((await publish(gh, nothingToPost({ repository: 'o/r', pr: 42 }, outcome))).skipped).toBe(true);
+      expect((await publish(gh, doc)).skipped).toBe(true);
       // Not even a read: there is nothing to check.
       expect(gh.calls).toEqual([]);
     }
@@ -668,12 +671,13 @@ describe('handing the document from one job to the next', () => {
   });
 
   it('a review step that ends green always leaves a document; one that ends red leaves none', async () => {
-    const outage = () => Promise.reject(Object.assign(new Error('402'), { code: 'REVIEW_FAILED', providerOutcome: 'refused' }));
+    const outage = () => Promise.reject(Object.assign(new Error('402'), { code: 'REVIEW_FAILED', providerOutcome: 'refused', commits: { headSha: HEAD, baseSha: BASE } }));
     // Not required: green, with a warning, and a document that says there is nothing to post.
     const neutral = stepEnv({ REVIEW_REQUIRED: 'false' });
     expect(await finishJob({ env: neutral, run: outage, log: () => {}, emitResult: true })).toBe(0);
     const out = outputs(neutral.GITHUB_OUTPUT);
-    expect(parseResult(out.result)).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'refused' });
+    expect(parseResult(out.result)).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'refused',
+      reason: 'provider-unavailable', headSha: HEAD, baseSha: BASE });
     expect([out.verdict, out.provider, out.provider_class]).toEqual(['no-verdict-not-required', 'refused', 'refused']);
     // Required (the default, and every value but `false`): red, and nothing for a post job to act on.
     for (const required of [undefined, 'true', '', 'False', '0']) {
@@ -714,7 +718,7 @@ describe('the commands the action runs', () => {
   it('`post` needs no git, no shell, no provider key, no token and no network for a document with nothing to post', () => {
     const home = dir('cli');
     const env = { ...ENV, GITHUB_OUTPUT: path.join(home, 'out'),
-      REVIEW_RESULT: JSON.stringify(nothingToPost({ repository: 'o/r', pr: 42 }, 'skipped')) };
+      REVIEW_RESULT: JSON.stringify(noPost('draft')) };
     const result = run('post', env);
     expect(result.status, result.stderr).toBe(0);
     expect(outputs(env.GITHUB_OUTPUT)).toEqual({ outcome: 'skipped', skipped: 'true', review_id: '' });
@@ -946,13 +950,13 @@ describe('a run that failed between its post and its dismissals is finished by t
     const gh = interrupted();
     await expect(publishTo(gh, resultDoc())).rejects.toThrow(/HTTP 502/);
     const skip = await produceReview({ env: ENV, api: gh.api, review: answered(), log: () => {} });
-    expect(skip).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
+    expect(skip).toEqual({ schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped', reason: 'already-reviewed', headSha: HEAD, baseSha: BASE, hunkHash: HASH });
     expect(await publishTo(gh, skip)).toEqual({ outcome: 'skipped', skipped: true, reviewId: 100 });
     settled(gh);
   });
 
   it('a skip document can finish dismissals and nothing more: it never posts, and needs the review it names to stand', async () => {
-    const skip = nothingToPost({ repository: 'o/r', pr: 42 }, 'skipped', { headSha: HEAD, baseSha: BASE, hunkHash: HASH });
+    const skip = noPost('already-reviewed');
     // No review covers those hunks: nothing is written, whatever blocks stand.
     const uncovered = github({ reviews: [block(3, OLD)] });
     expect(await publishTo(uncovered, skip)).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
@@ -969,7 +973,7 @@ describe('a run that failed between its post and its dismissals is finished by t
     const parse = (doc) => parseResult(JSON.stringify(doc));
     expect(parse(skip)).toEqual(skip);
     for (const key of ['headSha', 'baseSha', 'hunkHash']) expect(() => parse({ ...skip, [key]: undefined }), key).toThrow();
-    expect(() => parse({ ...skip, outcome: 'refused' })).toThrow(/names a snapshot beside an outcome that has none/);
+    expect(() => parse({ ...skip, outcome: 'refused' })).toThrow(/an outcome its reason does not imply/);
     expect(() => parse({ ...skip, headSha: 'HEAD' })).toThrow(/names no head commit/);
   });
 });
@@ -1273,5 +1277,115 @@ describe('a review too large for one body is shortened by whole pieces', () => {
     const body = renderReviewBody({ ...facts, summary: 'Short.', findings: [blocker(), finding()] });
     expect(body).not.toContain(BODY_SHORTENED);
     expect(jsonBlock(body).findings).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// "Nothing to post" is a claim the post half checks like any other
+
+describe('a document with nothing to post must say why, and for which head and base', () => {
+  const parse = (doc) => parseResult(JSON.stringify(doc));
+  const without = (doc, key) => Object.fromEntries(Object.entries(doc).filter(([name]) => name !== key));
+  const stands = (id, commit = HEAD) => ({ id, state: 'COMMENTED', user: BOT, commit_id: commit, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) });
+
+  it('the reasons are exactly the ones the review half has', async () => {
+    expect([...NO_POST_REASONS]).toEqual(['not-open', 'draft', 'already-reviewed', 'provider-unavailable']);
+    // Each is produced by the review half itself, and nothing else is.
+    const made = [];
+    for (const options of [{ state: 'closed' }, { draft: true }]) {
+      made.push(await produceReview({ env: ENV, api: github(options).api, review: () => { throw new Error('not asked'); }, log: () => {} }));
+    }
+    made.push(await produceReview({ env: ENV, api: github({ reviews: [stands(3)] }).api, review: answered(), log: () => {} }));
+    const home = dir('reasons');
+    const env = { ...ENV, GITHUB_OUTPUT: path.join(home, 'out'), REVIEW_REQUIRED: 'false' };
+    const outage = async () => { throw Object.assign(new Error('The provider timed out.'), { code: 'ETIMEDOUT', providerOutcome: 'timeout' }); };
+    expect(await finishJob({ env, emitResult: true, log: () => {},
+      run: async () => { const result = await produceReview({ env, api: github().api, review: outage, log: () => {} }); return { outcome: result.outcome, result }; } })).toBe(0);
+    made.push(JSON.parse(outputs(env.GITHUB_OUTPUT).result));
+    expect(made.map((doc) => [doc.action, doc.reason, doc.outcome])).toEqual([['none', 'not-open', 'skipped'], ['none', 'draft', 'skipped'],
+      ['none', 'already-reviewed', 'skipped'], ['none', 'provider-unavailable', 'timeout']]);
+    for (const doc of made) {
+      expect([doc.headSha, doc.baseSha]).toEqual([HEAD, BASE]);
+      expect(parse(doc)).toEqual(doc);
+    }
+  });
+
+  it('accepts each real reason, and posts nothing for any of them', async () => {
+    const docs = [noPost('not-open'), noPost('draft'), noPost('already-reviewed'), ...['refused', 'quota', 'provider-error', 'timeout', 'malformed']
+      .map((outcome) => noPost('provider-unavailable', { outcome }))];
+    for (const doc of docs) {
+      expect(parse(doc), doc.reason).toEqual(doc);
+      // A stale block stands, and a review covers the hunks: only `already-reviewed` may dismiss, and nothing may post.
+      const gh = github({ reviews: [block(3, OLD), stands(7)] });
+      expect(await publishTo(gh, doc), doc.reason).toEqual({ outcome: 'skipped', skipped: true, reviewId: doc.reason === 'already-reviewed' ? 7 : null });
+      expect(gh.writes().map((call) => call.method), doc.reason).toEqual(doc.reason === 'already-reviewed' ? ['PUT'] : []);
+      if (doc.reason !== 'already-reviewed') expect(gh.calls, doc.reason).toEqual([]);
+    }
+  });
+
+  it('refuses a bare skip, a reason it does not know, and a reason with the wrong outcome', async () => {
+    const bare = { schema: RESULT_SCHEMA, repository: 'o/r', pr: 42, action: 'none', outcome: 'skipped' };
+    const cases = [
+      ['no reason and no commits (the document of an earlier revision)', bare, /does not say why/],
+      ['no reason beside valid commits', without(noPost('draft'), 'reason'), /does not say why/],
+      ['an unknown reason', { ...noPost('draft'), reason: 'maintainer-approved' }, /does not say why/],
+      ['a reason that is not text', { ...noPost('draft'), reason: ['draft'] }, /does not say why/],
+      ['a reason from the prototype', { ...noPost('draft'), reason: 'toString' }, /does not say why/],
+      ['an outage called a skip', noPost('provider-unavailable'), /outcome its reason does not imply/],
+      ['a skip called an outage', noPost('draft', { outcome: 'refused' }), /outcome its reason does not imply/],
+      ['a hunk hash beside a reason that has none', { ...noPost('draft'), hunkHash: HASH }, /expected fields/],
+      ['a review to post smuggled in', { ...noPost('draft'), summary: 'x', findings: [], reducedModes: [], model: MODEL }, /expected fields/],
+    ];
+    for (const [name, doc, message] of cases) {
+      expect(() => parse(doc), name).toThrow(message);
+      // The step is red, and GitHub was not asked anything.
+      const gh = github({ reviews: [block(3, OLD), stands(7)] });
+      await expect(publishTo(gh, doc), name).rejects.toThrow(message);
+      expect(gh.calls, name).toEqual([]);
+    }
+    const lines = [];
+    expect(await postJob({ env: { ...ENV, REVIEW_RESULT: JSON.stringify(bare) }, log: (line) => lines.push(line) })).toBe(1);
+    expect(lines).toEqual(['::error title=PR review not posted::The review result does not say why there is nothing to post']);
+  });
+
+  it('refuses one that does not name its head or its base, whatever the reason', () => {
+    for (const reason of NO_POST_REASONS) {
+      const doc = noPost(reason, reason === 'provider-unavailable' ? { outcome: 'refused' } : {});
+      expect(() => parse(without(doc, 'headSha')), reason).toThrow(/names no head commit/);
+      expect(() => parse(without(doc, 'baseSha')), reason).toThrow(/names no base commit/);
+      expect(() => parse({ ...doc, headSha: 'main' }), reason).toThrow(/names no head commit/);
+      expect(() => parse({ ...doc, baseSha: HEAD.slice(0, 12) }), reason).toThrow(/names no base commit/);
+    }
+    expect(() => parse(without(noPost('already-reviewed'), 'hunkHash'))).toThrow(/carries no reviewed-hunk hash/);
+  });
+
+  it('a skip for a head or base that is no longer the pull request\'s posts nothing, dismisses nothing, and says so', async () => {
+    for (const [stale, what] of [[{ headSha: OTHER }, /moved from head/], [{ baseSha: OTHER }, /moved from base/]]) {
+      // The newest review covers the hunks the document names, and an older block stands: everything a dismissal needs.
+      const gh = github({ reviews: [block(3, OLD), stands(7)] });
+      const lines = [];
+      const result = await publishReview({ env: ENV, api: gh.api, result: JSON.stringify(noPost('already-reviewed', stale)), log: (line) => lines.push(line) });
+      expect(result).toEqual({ outcome: 'skipped', skipped: true, reviewId: null });
+      expect(gh.writes()).toEqual([]);
+      expect(gh.stored.find((review) => review.id === 3).state).toBe('CHANGES_REQUESTED');
+      // Only the pull request was read: the reviews were not even listed.
+      expect(gh.calls.map((call) => call.endpoint)).toEqual(['repos/o/r/pulls/42']);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^::notice title=Skip not acted on::PR #42 /);
+      expect(lines[0]).toMatch(what);
+      expect(lines[0]).toContain('nothing was posted and nothing dismissed');
+    }
+    // The same document for the live head and base is acted on.
+    const live = github({ reviews: [block(3, OLD), stands(7)] });
+    await publishTo(live, noPost('already-reviewed'));
+    expect(live.stored.find((review) => review.id === 3).state).toBe('DISMISSED');
+  });
+
+  it('a review step that cannot name the head and base of an outage writes no document at all', async () => {
+    const home = dir('no-commits');
+    const env = { ...ENV, GITHUB_OUTPUT: path.join(home, 'out'), REVIEW_RESULT_OUT: path.join(home, 'result.json'), REVIEW_REQUIRED: 'false' };
+    const outage = () => Promise.reject(Object.assign(new Error('402'), { code: 'REVIEW_FAILED', providerOutcome: 'refused' }));
+    await expect(finishJob({ env, run: outage, log: () => {}, emitResult: true })).rejects.toThrow(/names no head commit/);
+    expect(existsSync(env.REVIEW_RESULT_OUT)).toBe(false);
   });
 });
