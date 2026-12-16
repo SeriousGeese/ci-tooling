@@ -54,5 +54,5 @@ Programs that span several repositories, decisions that bind several of them, an
 milestones are tracked in the organization's own issue database, not here. A change to this
 repository's code is still an issue in this repository's database, linked to the organization
 issue that tracks it. Maintainers find the rules for what goes where, and how to reach and link
-that database, in the shared doc `org-beads.md` in the private `agent-tooling` repository
+that database, in the shared doc org-beads.md in the private `agent-tooling` repository
 (docs/agents/shared/).
