@@ -197,11 +197,13 @@ test('the real review-provider.sh: the engine answered and cp then failed -> red
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-cp-'));
   try {
     const unix = (p) => p.replaceAll('\\', '/');
-    fs.writeFileSync(path.join(dir, 'engine.sh'), `review_llm() { FIXES_FILE=${unix(path.join(dir, 'absent.json'))}; LLM_USED_TIER=openrouter; LLM_USED_MODEL=vendor/m; return 0; }\n`);
+    // The wrapper runs the engine beside it: a copy of the wrapper, beside a stub engine.
+    fs.copyFileSync(path.join(ENGINE, 'review-provider.sh'), path.join(dir, 'review-provider.sh'));
+    fs.writeFileSync(path.join(dir, 'pr-review.sh'), `review_llm() { FIXES_FILE=${unix(path.join(dir, 'absent.json'))}; LLM_USED_TIER=openrouter; LLM_USED_MODEL=vendor/m; return 0; }\n`);
     fs.writeFileSync(path.join(dir, 'prompt.md'), 'p');
     fs.writeFileSync(path.join(dir, 'input.json'), '{}');
-    const r = spawnSync('bash', [unix(path.join(ENGINE, 'review-provider.sh'))], { encoding: 'utf8',
-      env: { ...process.env, REVIEW_ENGINE: unix(path.join(dir, 'engine.sh')), REVIEW_PROMPT: unix(path.join(dir, 'prompt.md')),
+    const r = spawnSync('bash', [unix(path.join(dir, 'review-provider.sh'))], { encoding: 'utf8',
+      env: { ...process.env, REVIEW_PROMPT: unix(path.join(dir, 'prompt.md')),
         REVIEW_INPUT: unix(path.join(dir, 'input.json')), REVIEW_OUTPUT: unix(dir) } });
     assert.equal(r.status, 1, r.stderr);
     const outcome = classifyProviderProcess({ status: r.status, signal: r.signal, stderr: r.stderr });

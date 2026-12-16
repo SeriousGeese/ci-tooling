@@ -115,15 +115,17 @@ jobs:
           pr-number: '1'
           result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped"}'
 
-      # The same half on a document it must refuse. The step is allowed to
-      # fail so that the check below can require that it did.
+      # The same half on a document it must refuse: the document above, which
+      # passes, with one field no document may carry. Nothing else about it is
+      # wrong, so only the check for unknown fields can fail it. The step is
+      # allowed to fail so that the check below can require that it did.
       - id: review-refused
         continue-on-error: true
         uses: ./actions/pr-review-read-only
         with:
           mode: post
           pr-number: '1'
-          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"post","event":"APPROVE"}'
+          result: '{"schema":"seriousgeese.pr-review-result/v1","repository":"${{ github.repository }}","pr":1,"action":"none","outcome":"skipped","event":"APPROVE"}'
 
       - name: Check the read-only review's post half
         env:

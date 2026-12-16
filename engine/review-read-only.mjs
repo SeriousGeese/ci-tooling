@@ -36,8 +36,11 @@
  *
  * IT RECONCILES ITS OWN PRIOR REVIEWS. GitHub's "dismiss stale reviews" covers approvals only, so a
  * bot REQUEST_CHANGES would outlive the push that fixed it. After posting, every earlier
- * CHANGES_REQUESTED review of this reviewer on the PR is dismissed through the dismissals API,
- * naming the new review. The new review is posted FIRST so a blocked PR is never unblocked in between.
+ * CHANGES_REQUESTED review of this reviewer on an OLDER head of the PR is dismissed through the
+ * dismissals API, naming the new review. The new review is posted FIRST so a blocked PR is never
+ * unblocked in between. The pull request is read again right before the post and before each
+ * dismissal: once its head or base is no longer the one reviewed, nothing more is written. A run
+ * that finds its review already posted finishes the dismissals an earlier attempt left undone.
  *
  * IT SKIPS ITSELF when nothing it would read has changed: the reviewed-hunk hash is written into
  * every review's marker line, and a head whose hash matches the latest marker review is not
@@ -60,6 +63,9 @@
  *   review  OPENROUTER_API_KEY / OPENROUTER_MODEL / OPENROUTER_FALLBACK_MODEL for the engine,
  *           REVIEW_PROMPT_FILE, REVIEW_REQUIRED, REVIEW_GENERATED_PATHS, REVIEW_RESULT_FILE (written)
  *   post    REVIEW_RESULT (the document) or REVIEW_RESULT_FILE (a file holding it)
+ *
+ * The engine it calls is the pr-review.sh beside this file, run by `bash` from the PATH. No
+ * environment variable can name another.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -355,16 +361,26 @@ const textValue = (value, name, max = 8000) => {
 };
 
 /**
- * The model's answer as findings: shape-checked, `required` derived from the severity. The model
- * supplies no ids, status, dismissals or approvals; an answer that carries one is refused.
+ * The shape every answer must have before anything is read out of it: a text summary, a `fixes`
+ * list, and no other list or object. One answer of a review split into parts is held to it exactly
+ * as a whole review is, BEFORE the parts are merged: the merge keeps only `summary` and `fixes`,
+ * so a finding a part put under another key would otherwise vanish and the review publish clean.
  */
-export function normalizeFindings(response) {
+export function requireReviewShape(response) {
   requireValue(response && typeof response.summary === 'string' && response.summary.length <= 8000 && Array.isArray(response.fixes),
     'Provider did not return a review');
   // A list or object under any other key (a `findings` beside an empty `fixes`) could
   // hold a finding this would drop: not the expected shape, so not posted. A scalar beside them is ignored.
   requireValue(!Object.entries(response).some(([key, value]) => key !== 'summary' && key !== 'fixes' && value !== null && typeof value === 'object'),
     'The review holds a list or object outside `summary` and `fixes`');
+}
+
+/**
+ * The model's answer as findings: shape-checked, `required` derived from the severity. The model
+ * supplies no ids, status, dismissals or approvals; an answer that carries one is refused.
+ */
+export function normalizeFindings(response) {
+  requireReviewShape(response);
   requireValue(response.fixes.length <= 100, 'Too many findings');
   return response.fixes.map(fix => {
     requireValue(!('status' in fix) && !('dismissal' in fix) && !('id' in fix), 'Model supplied resolution authority');
@@ -1224,9 +1240,9 @@ export function buildReviewInput(git, { context, pr, mergeBase, assets = new Set
 export function mergePartAnswers(answers) {
   assert(Array.isArray(answers) && answers.length > 0, 'Provider did not return a review');
   if (answers.length === 1) return answers[0];
-  for (const { response } of answers) {
-    assert(response && typeof response.summary === 'string' && Array.isArray(response.fixes), 'Provider did not return a review');
-  }
+  // The projection below keeps `summary` and `fixes` only, so each part is checked first. The limit
+  // on the number of findings stays with the merged review (normalizeFindings).
+  for (const { response } of answers) requireReviewShape(response);
   const lead = `Reviewed in ${answers.length} parts.`;
   const share = Math.floor((8000 - lead.length) / answers.length);
   const summary = lead + answers.map(({ response }, index) => {
@@ -1240,8 +1256,12 @@ export function mergePartAnswers(answers) {
 
 /** The built-in prompt: generic, and names no product. A consumer's own replaces it whole. */
 export const DEFAULT_PROMPT_FILE = join(scriptDir, 'review-read-only-prompt.md');
-/** The most bytes of a prompt file. The model's time and context go to the pull request, not to the prompt. */
-export const MAX_PROMPT_BYTES = 200_000;
+/**
+ * The most bytes of a prompt file. The engine hands the prompt to jq as ONE argument, and Linux
+ * refuses a single argument of 128 KiB (131,072 bytes) or more, so a larger prompt would fail
+ * before any request was made. The bound stays clear of that.
+ */
+export const MAX_PROMPT_BYTES = 120_000;
 
 /**
  * The prompt file of this review: REVIEW_PROMPT_FILE (the action's `prompt-file` input) or the
@@ -1282,10 +1302,18 @@ export function reviewSnapshot(context, pr, env, { execute = execFileSync, mask 
   const header = Buffer.from(`x-access-token:${env.GH_TOKEN}`).toString('base64');
   // Mask the derivative before any child can emit it. The secret is only in the environment.
   mask(`::add-mask::${header}\n::add-mask::AUTHORIZATION: basic ${header}\n`);
+  // No child is handed the raw GitHub token. git authenticates with the header below, scoped to
+  // github.com, which is all a partial clone's later fetches need; the model call needs none.
+  const withoutToken = { ...env };
+  for (const name of ['GH_TOKEN', 'GITHUB_TOKEN']) delete withoutToken[name];
   // Literal pathspecs: a changed file named like a glob or pathspec magic selects only itself.
   // git and the blob scan are not handed the provider key: only the provider call below is.
-  const withoutProviderKey = { ...env };
+  const withoutProviderKey = { ...withoutToken };
   delete withoutProviderKey.OPENROUTER_API_KEY;
+  // The engine is the pr-review.sh beside this file and nothing else: a REVIEW_ENGINE or REVIEW_BASH
+  // left in a caller's environment selects nothing here, and is not passed on.
+  const providerEnv = { ...withoutToken };
+  for (const name of ['REVIEW_ENGINE', 'REVIEW_BASH']) delete providerEnv[name];
   const gitEnv = { ...withoutProviderKey, GIT_LFS_SKIP_SMUDGE: '1', GIT_LITERAL_PATHSPECS: '1', GIT_CONFIG_COUNT: '1',
     GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${header}` };
   const git = (...args) => execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
@@ -1333,10 +1361,10 @@ export function reviewSnapshot(context, pr, env, { execute = execFileSync, mask 
       // class it is (review-outcome.mjs), so a review that is not required can end
       // with a warning instead of a red job. A git or GitHub failure elsewhere carries no class.
       try {
-        execute(env.REVIEW_BASH || 'bash', [bashPath(join(scriptDir, 'review-provider.sh'))], {
-          cwd: scriptDir, env: { ...env, PR_NUMBER: String(context.pr), PR_HEAD_REF: pr.head.ref,
+        execute('bash', [bashPath(join(scriptDir, 'review-provider.sh'))], {
+          cwd: scriptDir, env: { ...providerEnv, PR_NUMBER: String(context.pr), PR_HEAD_REF: pr.head.ref,
             PR_BASE_REF: pr.base.ref, PR_AUTHOR: pr.user.login, REPO: context.repository, WORK_DIR: bashPath(work),
-            REVIEW_ENGINE: bashPath(resolve(env.REVIEW_ENGINE || join(scriptDir, 'pr-review.sh'))), REVIEW_PROMPT: bashPath(prompt),
+            REVIEW_PROMPT: bashPath(prompt),
             REVIEW_INPUT: bashPath(join(home, 'input.json')), REVIEW_OUTPUT: bashPath(result) },
           timeout: remaining, maxBuffer: 2_000_000, stdio: ['ignore', 'pipe', 'pipe'],
         });
@@ -1414,6 +1442,10 @@ export function reviewSnapshot(context, pr, env, { execute = execFileSync, mask 
       // text this request never saw, and is refused like any other unlocatable anchor.
       const sent = Object.create(null);
       for (const path of part.paths) sent[path] = files[path];
+      // An answer from a tier that may not issue a verdict is handed back as it is: none of its
+      // findings is located or kept, and it is not asked for a correction. Its model makes the
+      // whole review unadmitted (mergePartAnswers), so nothing of it is ever posted.
+      if (!paidTier(answer.model)) return answer;
       const refusals = findingRefusals(answer.response, sent);
       if (refusals.length > 0) {
         // ONE correction turn a request, never a second: the reviewer is told what was refused and
@@ -1423,6 +1455,9 @@ export function reviewSnapshot(context, pr, env, { execute = execFileSync, mask 
         }
         const first = answer.response;
         answer = ask(correctionInput(part.input, first, refusals), directories(join(scratch, `part-${index + 1}-correction`)));
+        // The same check for the correction: a correction another tier wrote corrects nothing, and
+        // is never merged with the paid answer's findings under one model's name.
+        if (!paidTier(answer.model)) return answer;
         // A NON-BLOCKING finding whose anchor is STILL not in the snapshot is dropped, and the review
         // says so. A BLOCKING one is never dropped (that would downgrade REQUEST_CHANGES
         // to COMMENT) and, like a bad severity, fails the review as before.
@@ -1447,7 +1482,9 @@ export function reviewSnapshot(context, pr, env, { execute = execFileSync, mask 
 
 /** The first line of every review this engine posts. Everything a later run needs is on it. */
 export const REVIEW_MARKER = '<!-- seriousgeese-pr-review:v2';
-const MARKER_LINE = /^<!-- seriousgeese-pr-review:v2 hunks=([a-f0-9]{64}) outcome=(clean|findings|unreviewed) -->$/m;
+const MARKER_LINE = /^<!-- seriousgeese-pr-review:v2 hunks=([a-f0-9]{64}) outcome=(clean|findings|unreviewed) -->$/;
+/** The states a review this action posted can be in: as posted (COMMENT, REQUEST_CHANGES) or dismissed since. */
+export const MARKER_REVIEW_STATES = Object.freeze(['COMMENTED', 'CHANGES_REQUESTED', 'DISMISSED']);
 export const FINDINGS_SCHEMA = 'seriousgeese.pr-review-findings/v2';
 /** The most UTF-8 bytes of a review body. GitHub refuses 65,536; the bound leaves room for its own notice. */
 export const BODY_LIMIT = 60_000;
@@ -1472,9 +1509,15 @@ export function reviewerLogins(env) {
 
 export const reviewMarker = ({ hunkHash, outcome }) => `${REVIEW_MARKER} hunks=${hunkHash} outcome=${outcome} -->`;
 
-/** The marker facts of a review body, or null when it is not one of ours. */
+/**
+ * The marker facts of a review body, or null when it is not one of ours. The marker counts only as
+ * the body's exact FIRST line, where this action writes it. A marker anywhere else is a quotation
+ * (a review that cites another, a fenced diff of this file) and identifies nothing.
+ */
 export function parseMarker(body) {
-  const match = MARKER_LINE.exec(String(body ?? ''));
+  const text = String(body ?? '');
+  const end = text.indexOf('\n');
+  const match = MARKER_LINE.exec((end === -1 ? text : text.slice(0, end)).replace(/\r$/, ''));
   return match ? { hunkHash: match[1], outcome: match[2] } : null;
 }
 
@@ -1486,11 +1529,39 @@ export function hunkHash(diffText) {
 export const reviewEvent = findings => findings.some(finding => finding.required) ? 'REQUEST_CHANGES' : 'COMMENT';
 
 function markdown(value) {
-  return String(value).replace(/[\\`*_[\]<>#]/g, '\\$&').replace(/[\r\n]+/g, ' ')
+  return String(value).replace(/[\\`*_[\]<>#~]/g, '\\$&').replace(/[\r\n]+/g, ' ')
     // GitHub links mentions, issue references and bare URLs after markdown escaping; a zero-width
     // space splits each trigger so nobody is notified or linked from quoted reviewer text.
     .replace(/@/g, '@\u200b').replace(/#(?=\d)/g, '#\u200b').replace(/\bGH-(?=\d)/gi, '$&\u200b')
     .replace(/:\/\//g, ':\u200b//').replace(/www\./gi, 'www\u200b.');
+}
+
+/**
+ * markdown() for text that starts a paragraph of its own (the summary, an inline comment's
+ * rationale). There the first characters could open a block instead of being read as text: a
+ * fence, a heading, an HTML block and a quote are already escaped by markdown(); this also takes
+ * away indentation (an indented code block), a list marker and a setext or table lead.
+ */
+function paragraph(value) {
+  return markdown(String(value ?? '').trim()).replace(/^(\d{1,9})([.)])/, '$1\\$2').replace(/^[-+=|]/, '\\$&');
+}
+
+/** `text` cut to at most `max` characters, whole code points only, with an ellipsis when cut. */
+function clip(text, max) {
+  const chars = Array.from(String(text ?? ''));
+  return chars.length <= max ? chars.join('') : `${chars.slice(0, max).join('')}…`;
+}
+
+/** The largest n in 0..max for which fits(n) holds, when fits(0) does and fits never recovers once it fails. */
+function largestFitting(max, fits) {
+  let low = 0;
+  let high = max;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle - 1;
+  }
+  return low;
 }
 
 const REDUCED_MODES = {
@@ -1532,43 +1603,100 @@ const findingLine = finding => `- **${finding.required ? 'blocking' : 'minor'}**
  * machine-readable copy, which the next review of this PR reads back). The run link is the LAST line.
  * `reviewedFiles` is summarised by reducedModes; a caller that already holds the summary passes
  * `reduced` instead.
+ *
+ * A body over BODY_LIMIT is made to fit by leaving out WHOLE pieces, never by cutting text: the
+ * marker, the JSON fence with both its ends and the run link are in every body. See fitBody.
  * @typedef {{ path: string, line: number, side: string, rule: string, anchor: string, rationale: string, action: string, severity: string, required: boolean }} Finding
- * @param {{ hunkHash: string, headSha: string, summary?: string, findings?: Finding[], reviewedFiles?: { path: string, mode: string }[],
- *   reduced?: { mode: string, count: number, paths: string[] }[], model?: { tier?: string, model?: string }, error?: string, runUrl: string }} options
+ * @typedef {{ hunkHash: string, headSha: string, summary?: string, findings?: Finding[], reviewedFiles?: { path: string, mode: string }[],
+ *   reduced?: { mode: string, count: number, paths: string[] }[], model?: { tier?: string, model?: string }, error?: string, runUrl: string }} BodyFacts
+ * @param {BodyFacts} facts
  */
-export function renderReviewBody({ hunkHash: hash, headSha, summary, findings = [], reviewedFiles = [], reduced = reducedModes(reviewedFiles),
-  model, error, runUrl }) {
+export function renderReviewBody(facts) {
+  const full = composeBody(facts);
+  return utf8Bytes(full) <= BODY_LIMIT ? full : fitBody(facts);
+}
+
+/**
+ * What a shortened body leaves out. Each field is one whole piece:
+ * @typedef {{ clip?: number, summary?: number, optionalLines?: boolean, json?: number, modes?: boolean, blocking?: number }} BodyCut
+ *   clip           characters of a finding's rationale and action kept in its list line
+ *   summary        characters of the summary kept
+ *   optionalLines  false: the minor findings are in the JSON block only
+ *   json           how many minor findings the JSON block holds (whole entries)
+ *   modes          false: the list of files not reviewed in full is left out
+ *   blocking       how many blocking findings are listed (each is an inline comment too)
+ * @param {BodyFacts} facts @param {BodyCut} [cut]
+ */
+function composeBody({ hunkHash: hash, headSha, summary, findings = [], reviewedFiles = [], reduced = reducedModes(reviewedFiles),
+  model, error, runUrl }, cut) {
   const outcome = error ? 'unreviewed' : findings.some(finding => finding.required) ? 'findings' : 'clean';
   const blocking = findings.filter(finding => finding.required);
   const optional = findings.filter(finding => !finding.required);
+  const line = finding => findingLine(cut?.clip === undefined ? finding :
+    { ...finding, rationale: clip(finding.rationale, cut.clip), action: clip(finding.action, cut.clip) });
   const head = [reviewMarker({ hunkHash: hash, outcome }), `## PR review: ${outcome}`, '', `Reviewed head: ${headSha}`, ''];
   if (error) {
     head.push(`This PR could not be machine-reviewed: ${markdown(error)}`, '',
       'A maintainer reviews it by hand and dismisses this review with a reason, or the PR is changed as the reason says.', '');
   } else {
-    head.push(markdown(summary), '');
+    head.push(paragraph(cut?.summary === undefined ? summary : clip(summary, cut.summary)), '');
     if (blocking.length > 0) {
+      const listed = blocking.slice(0, cut?.blocking ?? blocking.length);
       head.push(`${blocking.length} blocking finding(s) (security, data loss or corruption, cross-tenant data exposure or a common-path crash). ` +
         'Fix them and push; this review is dismissed by the next run when the hunks change. A wrong finding is dismissed by a maintainer with a reason.', '',
-      ...blocking.map(findingLine), '');
+      ...listed.map(line),
+      ...(listed.length < blocking.length ? [`- and ${blocking.length - listed.length} more, each in an inline comment or the linked run.`] : []), '');
     }
     if (optional.length > 0) {
+      const kept = optional.slice(0, cut?.json ?? optional.length);
       head.push(`${optional.length} minor finding(s), which do not block the merge. Nothing files them as follow-up work, so fix them in this change:`, '',
-        ...optional.map(findingLine), '', '```json',
-        JSON.stringify({ schema: FINDINGS_SCHEMA, headSha, findings: optional.map(({ path, line, side, rule, anchor, rationale, action, severity }) =>
-          ({ path, line, side, rule, anchor, rationale, action, severity })) }, null, 2), '```', '');
+        ...(cut?.optionalLines === false ? ['They are in the JSON block below only.'] : optional.map(line)), '', '```json',
+        JSON.stringify({ schema: FINDINGS_SCHEMA, headSha, findings: kept.map(({ path, line: at, side, rule, anchor, rationale, action, severity }) =>
+          ({ path, line: at, side, rule, anchor, rationale, action, severity })) }, null, 2), '```', '');
     }
     if (blocking.length === 0 && optional.length === 0) head.push('No defect found.', '');
-    head.push(reviewModes(reduced));
+    if (cut?.modes !== false) head.push(reviewModes(reduced));
     if (model?.model) head.push(`Model: ${markdown(model.model)}`, '');
   }
+  if (cut) head.push(BODY_SHORTENED, '');
   head.push(`[Review run](${runUrl})`);
-  return boundBody(head.join('\n'));
+  return head.join('\n');
+}
+
+/**
+ * A body over BODY_LIMIT, made to fit. Pieces go in this order until it does, each one whole:
+ * finding lines are clipped and the summary shortened; the minor findings' list lines go (the JSON
+ * block repeats them); then minor findings leave the JSON block from its end, whole entries, so
+ * what remains still parses; then the summary is cut short and the list of reduced-mode files
+ * goes; last, blocking lines leave from the end (each is an inline comment as well). The fence is
+ * rendered after its content is chosen, so it always has its closing line, and the run link is
+ * always the last line.
+ * @param {BodyFacts} facts
+ */
+function fitBody(facts) {
+  const findings = facts.findings ?? [];
+  const optional = findings.filter(finding => !finding.required).length;
+  const blocking = findings.length - optional;
+  const fits = cut => utf8Bytes(composeBody(facts, cut)) <= BODY_LIMIT;
+  /** @type {BodyCut} */
+  let cut = { clip: 300, summary: 2000 };
+  const steps = [
+    () => ({ ...cut, optionalLines: false }),
+    () => ({ ...cut, json: largestFitting(optional, count => fits({ ...cut, json: count })) }),
+    () => ({ ...cut, summary: 200, modes: false }),
+    () => ({ ...cut, blocking: largestFitting(blocking, count => fits({ ...cut, blocking: count })) }),
+  ];
+  for (const step of steps) {
+    if (fits(cut)) break;
+    cut = step();
+  }
+  // Nothing bounded is left to drop; boundBody is the last resort and keeps the marker and the link.
+  return boundBody(composeBody(facts, cut));
 }
 
 const utf8Bytes = text => Buffer.byteLength(text, 'utf8');
 const utf8Prefix = (text, bytes) => text.slice(0, new TextEncoder().encodeInto(text, new Uint8Array(bytes)).read);
-/** Bound a body WITHOUT losing its marker (first line) or its run link (last line). */
+/** Bound any text WITHOUT losing its first line (the marker) or its last (the run link). It cuts text; renderReviewBody does not rely on it. */
 export function boundBody(body, limit = BODY_LIMIT) {
   if (utf8Bytes(body) <= limit) return body;
   const whole = body.trimEnd();
@@ -1583,13 +1711,18 @@ export function boundBody(body, limit = BODY_LIMIT) {
 /** The inline comments of the blocking findings, in the review-comments API's shape. */
 export const inlineComments = findings => findings.filter(finding => finding.required).map(finding => ({
   path: finding.path, line: finding.line, side: finding.side === 'base' ? 'LEFT' : 'RIGHT',
-  body: `**Blocking: ${markdown(finding.rule)}**\n\n${markdown(finding.rationale)}\n\nAction: ${markdown(finding.action)}`,
+  body: `**Blocking: ${markdown(finding.rule)}**\n\n${paragraph(finding.rationale)}\n\nAction: ${markdown(finding.action)}`,
 }));
 
-/** This reviewer's marker reviews on a PR, newest last, each { id, state, hunkHash, outcome, body }. */
+/**
+ * This reviewer's marker reviews on a PR, newest last, each { id, state, commitId, hunkHash,
+ * outcome, body }. A review is this reviewer's when one of its logins wrote it, its first line is
+ * the marker, and its state is one this action leaves a review in (never an approval or a draft).
+ */
 export function markerReviews(reviews, logins = BOT_LOGINS) {
-  return reviews.filter(review => logins.includes(review.user?.login) && parseMarker(review.body))
-    .map(review => ({ id: review.id, state: review.state, body: review.body, ...parseMarker(review.body) }))
+  return reviews.filter(review => logins.includes(review.user?.login) && MARKER_REVIEW_STATES.includes(review.state) && parseMarker(review.body))
+    .map(review => ({ id: review.id, state: review.state, commitId: typeof review.commit_id === 'string' ? review.commit_id : null,
+      body: review.body, ...parseMarker(review.body) }))
     .sort((a, b) => a.id - b.id);
 }
 
@@ -1603,9 +1736,14 @@ export function shouldSkip(priorMarkerReviews, hash) {
   return Boolean(latest && latest.hunkHash === hash && latest.state !== 'DISMISSED');
 }
 
-/** The earlier marker reviews that still block and must be dismissed once `postedId` stands. */
-export const staleRequests = (priorMarkerReviews, postedId) =>
-  priorMarkerReviews.filter(review => review.state === 'CHANGES_REQUESTED' && review.id !== postedId);
+/**
+ * The earlier marker reviews that still block and must be dismissed once `postedId` stands: only
+ * those GitHub records against a commit that is NOT `headSha`, the head `postedId` is for. A block
+ * recorded against that head is never superseded by a run for the same head or an older one; it
+ * goes when a later head is reviewed, or when a maintainer dismisses it.
+ */
+export const staleRequests = (priorMarkerReviews, postedId, headSha) =>
+  priorMarkerReviews.filter(review => review.state === 'CHANGES_REQUESTED' && review.id !== postedId && review.commitId !== headSha);
 
 /** The optional findings of the newest marker review, for `untrusted.previousFindings`. */
 export function previousFindings(priorMarkerReviews) {
@@ -1690,9 +1828,17 @@ const boundedText = (value, what, max) => {
   return value;
 };
 
-/** The document of a review with nothing to post: a skip, or a provider outage on a review that is not required. */
-export function nothingToPost({ repository, pr }, outcome) {
-  return { schema: RESULT_SCHEMA, repository, pr, action: 'none', outcome };
+/**
+ * The document of a review with nothing to post: a skip, or a provider outage on a review that is
+ * not required. A skip made because the newest review already read these hunks also says which
+ * snapshot that was (`covered`: headSha, baseSha, hunkHash), so the post half can finish the
+ * dismissals an earlier, interrupted run of it left undone. It still posts nothing.
+ * @param {{ repository: string, pr: number }} context @param {string} outcome
+ * @param {{ headSha: string, baseSha: string, hunkHash: string }} [covered]
+ */
+export function nothingToPost({ repository, pr }, outcome, covered) {
+  return { schema: RESULT_SCHEMA, repository, pr, action: 'none', outcome,
+    ...(covered ? { headSha: covered.headSha, baseSha: covered.baseSha, hunkHash: covered.hunkHash } : {}) };
 }
 
 /**
@@ -1706,7 +1852,7 @@ export function nothingToPost({ repository, pr }, outcome) {
  *   - a posted result must name an admitted paid tier, or be a NO_RETRY refusal of the PR itself;
  *   - `outcome` must be the one the findings imply.
  *
- * The caller still has to match `repository`, `pr` and `headSha` against GitHub (publishReview).
+ * The caller still has to match `repository`, `pr`, `headSha` and `baseSha` against GitHub (publishReview).
  * @param {unknown} text
  */
 export function parseResult(text) {
@@ -1722,16 +1868,24 @@ export function parseResult(text) {
   requireValue(typeof doc.repository === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(doc.repository), 'The review result names no repository');
   requireValue(Number.isSafeInteger(doc.pr) && doc.pr > 0, 'The review result names no pull request');
   const identity = { schema: RESULT_SCHEMA, repository: doc.repository, pr: doc.pr };
+  const snapshot = () => {
+    requireValue(typeof doc.headSha === 'string' && SHA.test(doc.headSha), 'The review result names no head commit');
+    requireValue(typeof doc.baseSha === 'string' && SHA.test(doc.baseSha), 'The review result names no base commit');
+    requireValue(typeof doc.hunkHash === 'string' && /^[a-f0-9]{64}$/.test(doc.hunkHash), 'The review result carries no reviewed-hunk hash');
+    return { headSha: doc.headSha, baseSha: doc.baseSha, hunkHash: doc.hunkHash };
+  };
   if (doc.action === 'none') {
-    exactKeys(doc, 'The review result', ['schema', 'repository', 'pr', 'action', 'outcome']);
+    const covered = ['headSha', 'baseSha', 'hunkHash'];
+    exactKeys(doc, 'The review result', ['schema', 'repository', 'pr', 'action', 'outcome'], covered);
     requireValue(NOTHING_TO_POST.includes(doc.outcome), 'The review result has an unknown outcome');
-    return { ...identity, action: 'none', outcome: doc.outcome };
+    if (!covered.some(key => Object.hasOwn(doc, key))) return { ...identity, action: 'none', outcome: doc.outcome };
+    // The snapshot a skip names is all three facts or none, and only a skip names one.
+    requireValue(doc.outcome === 'skipped', 'The review result names a snapshot beside an outcome that has none');
+    return { ...identity, action: 'none', outcome: doc.outcome, ...snapshot() };
   }
   requireValue(doc.action === 'post', 'The review result has an unknown action');
-  requireValue(typeof doc.headSha === 'string' && SHA.test(doc.headSha), 'The review result names no head commit');
-  requireValue(typeof doc.hunkHash === 'string' && /^[a-f0-9]{64}$/.test(doc.hunkHash), 'The review result carries no reviewed-hunk hash');
-  const posted = { ...identity, action: 'post', headSha: doc.headSha, hunkHash: doc.hunkHash };
-  const common = ['schema', 'repository', 'pr', 'action', 'outcome', 'headSha', 'hunkHash'];
+  const posted = { ...identity, action: 'post', ...snapshot() };
+  const common = ['schema', 'repository', 'pr', 'action', 'outcome', 'headSha', 'baseSha', 'hunkHash'];
   if (Object.hasOwn(doc, 'error')) {
     exactKeys(doc, 'The review result', [...common, 'error']);
     boundedText(doc.error, 'The refusal', MAX_RESULT_ERROR);
@@ -1832,7 +1986,10 @@ export async function produceReview({ env = process.env, api = githubApi(env.GH_
         `${failure.stderr ? `: ${String(failure.stderr).trim().slice(-400)}` : ''}` :
         `Review did not complete: ${boundedReason(String(failure.message))}`;
   }
-  if (result?.skipped) return nothingToPost(context, 'skipped');
+  if (result?.skipped) {
+    return nothingToPost(context, 'skipped', typeof result.hunkHash === 'string' && /^[a-f0-9]{64}$/.test(result.hunkHash)
+      ? { headSha: pr.head.sha, baseSha: pr.base.sha, hunkHash: result.hunkHash } : undefined);
+  }
   if (!error && !paidTier(/** @type {ReviewResult} */ (result).model)) {
     error = unadmittedTierReason(/** @type {ReviewResult} */ (result).model);
     providerOutcome = classifyUnadmittedTier(/** @type {ReviewResult} */ (result).model);
@@ -1844,13 +2001,15 @@ export async function produceReview({ env = process.env, api = githubApi(env.GH_
   // gets a marker: one derived from the head, so the same head is not refused again on a re-run.
   const hash = result?.hunkHash ?? refusalHash ?? hunkHash(`unreviewed:${pr.head.sha}`);
   const posted = { schema: RESULT_SCHEMA, repository: context.repository, pr: context.pr, action: 'post' };
-  if (error) return { ...posted, outcome: 'unreviewed', headSha: pr.head.sha, hunkHash: hash, error: boundedReason(error, MAX_RESULT_ERROR) };
+  // The base as well as the head: the same head against another base is another diff.
+  const snapshot = { headSha: pr.head.sha, baseSha: pr.base.sha, hunkHash: hash };
+  if (error) return { ...posted, outcome: 'unreviewed', ...snapshot, error: boundedReason(error, MAX_RESULT_ERROR) };
   const answered = /** @type {{ response: { summary: string, fixes: object[] }, model: { tier: string, model: string } }} */ (result);
   // A paid answer normalizeFindings refuses (a long rule, an extra id or status, an empty action,
   // over 100 findings) may hold a located BLOCKING finding, so it is NOT classed as a provider
   // failure: it throws unclassed, and stays red whether or not the review is required.
   const findings = normalizeFindings(answered.response);
-  return { ...posted, outcome: findings.some(finding => finding.required) ? 'findings' : 'clean', headSha: pr.head.sha, hunkHash: hash,
+  return { ...posted, outcome: findings.some(finding => finding.required) ? 'findings' : 'clean', ...snapshot,
     summary: answered.response.summary,
     findings: findings.map(({ path, line, side, rule, anchor, rationale, action, severity }) => ({ path, line, side, rule, anchor, rationale, action, severity })),
     reducedModes: reducedModes(result?.reviewedFiles ?? []), model: { tier: answered.model.tier, model: answered.model.model } };
@@ -1861,11 +2020,25 @@ export async function produceReview({ env = process.env, api = githubApi(env.GH_
  * pull requests and nothing else: no provider key, no git, no child process.
  *
  * Nothing is posted when the document has nothing to post, when the PR is closed or a draft, when
- * its head is no longer the head that was reviewed, or when the newest review of this reviewer
- * already read the same hunks and still stands (so running this half twice posts once).
+ * its head or its base is no longer the one that was reviewed, or when the newest review of this
+ * reviewer already read the same hunks and still stands (so running this half twice posts once).
+ *
+ * THE PULL REQUEST IS READ AGAIN before every write: right before the review is posted, and right
+ * before each dismissal. The moment its head or base differs from the document's, this run writes
+ * nothing more; the run for the new snapshot owns what happens next. That narrows the window in
+ * which an older run could act on a newer head to one request. It does not close it: callers must
+ * also run one review at a time per pull request (a workflow `concurrency:` group).
+ *
+ * IT FINISHES WHAT AN EARLIER RUN LEFT. When the newest review already covers the document's hunks
+ * (this run's own review, posted by an attempt that then failed on a dismissal), that review's id
+ * is used and the outstanding dismissals are made before this run reports success.
+ *
+ * Only a REQUEST_CHANGES of this reviewer recorded against a commit that is not the current head
+ * is ever dismissed (staleRequests).
  * Returns { outcome, skipped, reviewId }:
  *
  *   outcome   clean | findings | unreviewed (a NO_RETRY refusal, posted as a block) | skipped
+ *   reviewId  the review that stands for the snapshot: the one posted, or the one already there
  * @param {{ env?: NodeJS.ProcessEnv, api?: GithubApi, result: unknown, log?: (message: string) => void }} options `api` defaults to a client for GH_TOKEN
  */
 export async function publishReview({ env = process.env, api, result, log = message => console.log(message) }) {
@@ -1879,51 +2052,81 @@ export async function publishReview({ env = process.env, api, result, log = mess
     }
     return facts;
   };
-  const nothing = () => finish({ outcome: 'skipped', skipped: true, reviewId: null });
-  if (doc.action === 'none') {
+  const nothing = (reviewId = null) => finish({ outcome: 'skipped', skipped: true, reviewId });
+  if (doc.action === 'none' && !doc.headSha) {
     log(doc.outcome === 'skipped' ? 'Nothing to post: the review was skipped.' : `Nothing to post: ${describeClass(doc.outcome)}.`);
     return nothing();
   }
-  api ??= githubApi(env.GH_TOKEN);
+  const client = api ?? githubApi(env.GH_TOKEN);
   const prefix = `repos/${context.repository}`;
-  const live = /** @type {LivePr} */ (await api(`${prefix}/pulls/${context.pr}`));
-  assert(live.number === context.pr && live.base?.repo?.full_name === context.repository, 'Live PR identity mismatch');
-  if (live.state !== 'open' || live.draft) {
-    log(`PR #${context.pr} is ${live.state}${live.draft ? ' (draft)' : ''}: nothing posted.`);
+  /** Why the document's snapshot is no longer the pull request, or '' while it still is. Reads GitHub each time. */
+  const moved = async () => {
+    const live = /** @type {LivePr} */ (await client(`${prefix}/pulls/${context.pr}`));
+    assert(live.number === context.pr && live.base?.repo?.full_name === context.repository, 'Live PR identity mismatch');
+    if (live.state !== 'open' || live.draft) return `is ${String(live.state).slice(0, 20)}${live.draft ? ' (draft)' : ''}`;
+    if (live.head?.sha !== doc.headSha) return `moved from head ${doc.headSha} to ${String(live.head?.sha).slice(0, 40)}`;
+    if (live.base?.sha !== doc.baseSha) return `moved from base ${doc.baseSha} to ${String(live.base?.sha).slice(0, 40)}`;
+    return '';
+  };
+  const first = await moved();
+  if (first) {
+    log(`PR #${context.pr} ${first}: nothing posted for the reviewed snapshot.`);
     return nothing();
   }
-  if (live.head.sha !== doc.headSha) {
-    log(`PR #${context.pr} moved from ${doc.headSha} to ${String(live.head.sha).slice(0, 40)} during the review: nothing posted for the old head.`);
-    return nothing();
+  const prior = markerReviews(await listAll(client, `${prefix}/pulls/${context.pr}/reviews`), reviewerLogins(env));
+  const standing = shouldSkip(prior, doc.hunkHash) ? prior.at(-1) : null;
+  /** Dismiss the stale blocks now that review `id` stands. Stops, having dismissed nothing more, once the PR has moved. */
+  const reconcile = async id => {
+    for (const stale of staleRequests(prior, id, doc.headSha)) {
+      const now = await moved();
+      if (now) {
+        log(`PR #${context.pr} ${now}: stale review ${stale.id} and any after it are left for the run of the new snapshot.`);
+        return;
+      }
+      await client(`${prefix}/pulls/${context.pr}/reviews/${stale.id}/dismissals`, 'PUT', {
+        message: `Superseded by review ${id} of head ${doc.headSha.slice(0, 12)} (the reviewed hunks changed).`, event: 'DISMISS' });
+      log(`Dismissed stale review ${stale.id}.`);
+    }
+  };
+  if (standing) {
+    // This snapshot's review is already there. Posting again would double it; stopping here would
+    // leave the blocks it superseded standing if the run that posted it failed before dismissing them.
+    log(`Nothing posted: the newest review on PR #${context.pr} (review ${standing.id}) already read hunks ${doc.hunkHash}.`);
+    await reconcile(standing.id);
+    return nothing(standing.id);
   }
-  const prior = markerReviews(await listAll(api, `${prefix}/pulls/${context.pr}/reviews`), reviewerLogins(env));
-  if (shouldSkip(prior, doc.hunkHash)) {
-    log(`Nothing posted: the newest review on PR #${context.pr} (review ${prior.at(-1).id}) already read hunks ${doc.hunkHash}.`);
+  if (doc.action === 'none') {
+    log('Nothing to post: the review was skipped, and the review it was skipped for no longer stands.');
     return nothing();
   }
   const findings = doc.error ? [] : doc.findings;
   const body = renderReviewBody({ hunkHash: doc.hunkHash, headSha: doc.headSha, summary: doc.summary, findings, reduced: doc.reducedModes ?? [],
     model: doc.model, error: doc.error, runUrl: context.runUrl });
   const event = doc.error ? 'REQUEST_CHANGES' : reviewEvent(findings);
-  const post = comments => api(`${prefix}/pulls/${context.pr}/reviews`, 'POST', { commit_id: doc.headSha, event, body, comments });
-  /** @type {{ id: number }} */
+  /** One POST, with the pull request read again right before it. Null when the PR moved: nothing was sent. */
+  const post = async comments => {
+    const now = await moved();
+    if (now) {
+      log(`PR #${context.pr} ${now}: nothing posted for the reviewed snapshot.`);
+      return null;
+    }
+    return /** @type {{ id: number }} */ (await client(`${prefix}/pulls/${context.pr}/reviews`, 'POST', { commit_id: doc.headSha, event, body, comments }));
+  };
+  /** @type {{ id: number } | null} */
   let posted;
   try {
-    posted = /** @type {{ id: number }} */ (await post(inlineComments(findings)));
+    posted = await post(inlineComments(findings));
   } catch (failure) {
     // A finding on a line outside the diff (a whole-file review cites unchanged lines) is refused
     // with 422 for the whole review. The findings are in the body too; post without the inline ones.
     if (/** @type {ReviewFailure} */ (failure).status !== 422 || findings.length === 0) throw failure;
     log(`GitHub refused the inline comments (HTTP 422); posting the review with the findings in its body only.`);
-    posted = /** @type {{ id: number }} */ (await post([]));
+    posted = await post([]);
   }
+  if (posted === null) return nothing();
   assert(Number.isSafeInteger(posted?.id), 'GitHub did not return the posted review');
   // The new review stands; now, and only now, the stale blocks go.
-  for (const stale of staleRequests(prior, posted.id)) {
-    await api(`${prefix}/pulls/${context.pr}/reviews/${stale.id}/dismissals`, 'PUT', {
-      message: `Superseded by review ${posted.id} of head ${doc.headSha.slice(0, 12)} (the reviewed hunks changed).`, event: 'DISMISS' });
-    log(`Dismissed stale review ${stale.id}.`);
-  }
+  await reconcile(posted.id);
   log(`Posted ${event} review ${posted.id} on PR #${context.pr} head ${doc.headSha}: ${doc.outcome}.`);
   if (env.GITHUB_STEP_SUMMARY) writeFileSync(env.GITHUB_STEP_SUMMARY, `${body}\n`, { flag: 'a' });
   return finish({ outcome: doc.outcome, skipped: false, reviewId: posted.id });

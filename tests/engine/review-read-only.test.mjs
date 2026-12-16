@@ -10,6 +10,7 @@ import { normalizeFindings, renderReviewBody, parseMarker, reviewMarker, hunkHas
   findingRefusals, recoverReplacementAnchor, recoverLooseAnchor, dropUnlocatableFindings, keepUnrefused, generatedReviewPath, reviewModeRefusal, paidTier, unadmittedTierReason, NO_RETRY,
   buildReviewInput, blobScanner, changesSincePreviousReview, previousReviewedHead, SINCE_REASONS, MAX_CHANGED_RANGES, githubApi,
   reviewSnapshot, finishJob, mayHoldFindings, textMayHoldFindings, completeAnswer, answerTextMayHoldFindings, rawAnswerText } from '../../engine/review-read-only.mjs';
+import { classifyUnadmittedTier } from '../../engine/review-outcome.mjs';
 
 /**
  * The read-only review's decision logic, ported with the driver: what is sent to the model, how a
@@ -60,9 +61,9 @@ test('the review body carries the marker first, the run link last, and the optio
 });
 
 test('reviewer text cannot mention, link or escape the body; inline comments cite the blocking findings only', () => {
-  const findings = normalizeFindings({ summary: 'see @dave #12 https://x.y', fixes: [{ ...blocking, description: 'bad `code` *here*' }, minor] });
-  const body = renderReviewBody({ hunkHash: HASH, headSha: HEAD, summary: 'see @dave #12 https://x.y', findings, runUrl: 'u' });
-  assert.ok(!body.includes('@dave') && !body.includes('#12 ') && !body.includes('https://x.y'));
+  const findings = normalizeFindings({ summary: 'see @example-user #12 https://x.y', fixes: [{ ...blocking, description: 'bad `code` *here*' }, minor] });
+  const body = renderReviewBody({ hunkHash: HASH, headSha: HEAD, summary: 'see @example-user #12 https://x.y', findings, runUrl: 'u' });
+  assert.ok(!body.includes('@example-user') && !body.includes('#12 ') && !body.includes('https://x.y'));
   assert.ok(body.includes('bad \\`code\\` \\*here\\*'));
   const comments = inlineComments(findings);
   assert.equal(comments.length, 1);
@@ -80,7 +81,7 @@ test('boundBody keeps the marker and the last line when it shortens', () => {
 
 test('markerReviews, shouldSkip, staleRequests and previousFindings read the bot reviews and nothing else', () => {
   const mine = (id, state, outcome, hash = HASH, extra = '') => ({ id, state, user: BOT, body: `${reviewMarker({ hunkHash: hash, outcome })}\n${extra}` });
-  const reviews = [mine(3, 'CHANGES_REQUESTED', 'findings', 'c'.repeat(64)), { id: 4, state: 'APPROVED', user: { login: 'dave' }, body: 'lgtm' },
+  const reviews = [mine(3, 'CHANGES_REQUESTED', 'findings', 'c'.repeat(64)), { id: 4, state: 'APPROVED', user: { login: 'example-user' }, body: 'lgtm' },
     mine(2, 'DISMISSED', 'findings'), { id: 5, state: 'COMMENTED', user: BOT, body: 'not a marker review' }];
   const marked = markerReviews(reviews);
   assert.deepEqual(marked.map(r => r.id), [2, 3]);
@@ -154,7 +155,7 @@ test('a clean review is a COMMENT and dismisses the stale block; findings are a 
 test('the same hunks are not reviewed twice; a moved head posts nothing; a draft posts nothing', async () => {
   const prior = { id: 3, state: 'COMMENTED', user: BOT, body: reviewMarker({ hunkHash: HASH, outcome: 'clean' }) };
   const same = harness({ reviews: [prior], result: { response: { summary: 'x', fixes: [] }, model, hunkHash: HASH } });
-  assert.deepEqual(await same.run(), { outcome: 'skipped', skipped: true, reviewId: null });
+  assert.deepEqual(await same.run(), { outcome: 'skipped', skipped: true, reviewId: 3 });
   assert.ok(!same.calls.some(c => c.method === 'POST'));
   assert.match(same.logs.join('\n'), /already read hunks/);
 
@@ -211,7 +212,8 @@ test('the unpaid-tier failure names why the paid tier did not answer, and reads 
 test('review-provider.sh passes the paid-tier reason on: in model.json after a fallback, last on stderr when no tier answers', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-paid-'));
   const posix = p => p.replaceAll('\\', '/');
-  const engine = path.join(dir, 'engine.sh');
+  const engine = path.join(dir, 'pr-review.sh');
+  fs.copyFileSync(path.join(ENGINE, 'review-provider.sh'), path.join(dir, 'review-provider.sh'));
   const out = path.join(dir, 'out');
   fs.mkdirSync(out);
   for (const f of ['prompt', 'input']) fs.writeFileSync(path.join(dir, f), 'x');
@@ -225,9 +227,9 @@ review_llm() {
   return 1
 }
 `);
-  const run = (answer, extra = {}) => spawnSync('bash', [posix(path.join(ENGINE, 'review-provider.sh'))], {
+  const run = (answer, extra = {}) => spawnSync('bash', [posix(path.join(dir, 'review-provider.sh'))], {
     encoding: 'utf8',
-    env: { ...process.env, STUB_ANSWER: answer, REVIEW_ENGINE: posix(engine), REVIEW_PROMPT: posix(path.join(dir, 'prompt')),
+    env: { ...process.env, STUB_ANSWER: answer, REVIEW_PROMPT: posix(path.join(dir, 'prompt')),
       REVIEW_INPUT: posix(path.join(dir, 'input')), REVIEW_OUTPUT: posix(out), ...extra },
   });
   try {
@@ -592,7 +594,7 @@ function snapshotWith(t, provider, { now = Date.now } = {}) {
   };
   const pr = { number: 42, title: 't', body: 'b', head: { sha: repo.head, ref: 'feature' }, base: { sha: repo.base, ref: 'main' }, user: { login: 'dev' } };
   return () => reviewSnapshot(/** @type {any} */ ({ repository: 'o/r', pr: 42, previous: { findings: [] } }), /** @type {any} */ (pr),
-    { ...process.env, GH_TOKEN: 't', REVIEW_ENGINE: 'engine.sh' }, { execute: /** @type {any} */ (execute), mask: () => {}, now });
+    { ...process.env, GH_TOKEN: 't' }, { execute: /** @type {any} */ (execute), mask: () => {}, now });
 }
 
 /**
@@ -661,11 +663,18 @@ test('a missing or unreadable provider output is the wrapper\'s failure, not mal
   throwsClass(snapshotWith(t, answers('{"summary":"x","fixes":[{"path":"a.ts","line":3,"rule":"x","anc', model)), null);
 });
 
-test('a free-tier answer whose findings stay unlocatable after the correction turn is the paid tier\'s class', { skip: NO_GIT }, (t) => {
+test('a free-tier answer is handed back with none of its findings located or corrected; its class is the paid tier\'s', { skip: NO_GIT }, (t) => {
   const unlocatable = { summary: 's', fixes: [{ ...blocking, path: 'a.ts', line: 1, anchor: 'NOT IN THE FILE AT ALL' }] };
-  throwsClass(snapshotWith(t, answers(unlocatable, FREE_402)), 'refused');
+  const once = (answerModel) => {
+    let asked = 0;
+    const result = snapshotWith(t, (options) => { asked += 1; return answers(unlocatable, answerModel)(options); })();
+    assert.equal(asked, 1, 'no correction is asked of a tier that may not issue a verdict');
+    assert.equal(paidTier(result.model), false);
+    return classifyUnadmittedTier(result.model);
+  };
+  assert.equal(once(FREE_402), 'refused');
   // A free tier that answered with no outage reason for the paid tier: no class, red.
-  throwsClass(snapshotWith(t, answers(unlocatable, { tier: 'openrouter-free', model: 'vendor/m:free' })), null);
+  assert.equal(once({ tier: 'openrouter-free', model: 'vendor/m:free' }), null);
   // From the paid tier the same refusal is NOT a provider failure: it stays unclassed (red).
   throwsClass(snapshotWith(t, answers(unlocatable, model)), undefined);
 });
@@ -771,7 +780,7 @@ async function e2eJob(t, response, answerModel = model, provider = answers(respo
   repo.git('update-ref', 'refs/pull/42/head', repo.head);
   const out = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-review-e2e-'));
   t.onTestFinished(() => fs.rmSync(out, { recursive: true, force: true }));
-  const env = { ...process.env, GH_TOKEN: 't', REVIEW_ENGINE: 'engine.sh', GITHUB_REPOSITORY: 'o/r', REVIEW_PR_NUMBER: '42', GITHUB_RUN_ID: '7',
+  const env = { ...process.env, GH_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', REVIEW_PR_NUMBER: '42', GITHUB_RUN_ID: '7',
     GITHUB_RUN_ATTEMPT: '1', GITHUB_OUTPUT: path.join(out, 'out'), GITHUB_STEP_SUMMARY: path.join(out, 'summary'), REVIEW_REQUIRED: required };
   let asked = 0;
   const execute = (file, args, options) => {
@@ -958,7 +967,7 @@ test('a spent time budget before the provider is asked is a timeout', { skip: NO
   assert.equal(asked, 0, 'the provider was never asked');
 });
 
-test('the correction turn timing out is a timeout, and keeps that class after a free-tier first answer', { skip: NO_GIT }, (t) => {
+test('the correction turn timing out is a timeout; a free-tier first answer gets no correction turn', { skip: NO_GIT }, (t) => {
   const unlocatable = { summary: 's', fixes: [{ ...blocking, path: 'a.ts', line: 1, anchor: 'NOT IN THE FILE AT ALL' }] };
   const thenTimeout = (first) => {
     let call = 0;
@@ -969,7 +978,8 @@ test('the correction turn timing out is a timeout, and keeps that class after a 
     };
   };
   throwsClass(snapshotWith(t, thenTimeout(model)), 'timeout');
-  throwsClass(snapshotWith(t, thenTimeout(FREE_402)), 'timeout');
+  // A free-tier first answer is never corrected, so there is no second call to time out.
+  assert.equal(paidTier(snapshotWith(t, thenTimeout(FREE_402))().model), false);
 });
 
 test('the entry point exits 1 when the review fails, and when finishJob itself throws', () => {

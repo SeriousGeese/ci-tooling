@@ -346,8 +346,8 @@ of two things, and nothing else:
   and dismisses the review with a reason.
 
 Whether a finding blocks is derived from its severity alone, never taken from
-the model. A re-review dismisses the reviewer's own earlier REQUEST_CHANGES. A
-head whose changed hunks match the newest review is not reviewed again, so a
+the model. A re-review dismisses the reviewer's own REQUEST_CHANGES on an
+earlier head. A head whose changed hunks match the newest review is not reviewed again, so a
 rebase or a re-run costs no model call. A draft is skipped. When the reviewer
 itself fails (an outage, a timeout) nothing is posted.
 
@@ -362,6 +362,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions: {}
+
+# One review at a time for a pull request: see "One run at a time" below.
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   review:
@@ -409,6 +414,16 @@ rules, because the action runs the engine files of its own revision.
 | `review` | the provider key; a token with `contents: read` and `pull-requests: read` | read the pull request, its reviews and its git objects; call the model | write anything to GitHub |
 | `review-post` | a token with `pull-requests: write`; no provider key | post one review on that pull request; dismiss this reviewer's own stale REQUEST_CHANGES | call the model; approve; push; touch another pull request |
 
+**One run at a time.** Keep the `concurrency:` group. The post half reads the
+pull request again right before it posts and before each dismissal, and writes
+nothing more once the head or the base is no longer the one that was reviewed.
+That check and the write after it are still two requests, so two runs for the
+same pull request must not overlap: the group makes the second wait for the
+first. With `cancel-in-progress: false` a run is never stopped between posting
+its review and dismissing the ones it supersedes. If one is interrupted there
+anyway, the next run for that head finds its review already posted, posts
+nothing, and finishes the dismissals before it reports success.
+
 The runner needs `node` 20 or newer, `git`, `bash`, `jq` and `python3`, which
 GitHub's hosted Ubuntu runners have. Neither job needs a checkout.
 
@@ -453,10 +468,10 @@ reviewer's instructions.
 | `openrouter-api-key` | review | The provider key. `mode: post` refuses to start if it is given one. |
 | `openrouter-model`, `openrouter-fallback-model` | review | The paid model, the only one that may issue a verdict, and the fallback, whose answer is never posted. |
 | `llm-max-time` | review | Seconds for one model request. The engine default of 180 is short for a large pull request. |
-| `prompt-file` | review | Your prompt. Empty uses the built-in one. |
+| `prompt-file` | review | Your prompt, at most 120,000 bytes. Empty uses the built-in one. |
 | `required` | review | Only the exact text `false` relaxes anything: see below. |
 | `generated-paths` | review | Exact paths of generated files (lockfiles, snapshots), one a line, reviewed by their diff only. |
-| `reviewer-logins` | both | Set it, in both halves, when the token is not the workflow's own: the logins whose reviews are this reviewer's. |
+| `reviewer-logins` | both | Set it, in both halves, when the token is not the workflow's own: the logins whose reviews are this reviewer's. Use a login of its own (an app) where another workflow also posts reviews with the workflow token. |
 | `result` or `result-file` | post | The review half's result. Exactly one of them. |
 
 | output | from | meaning |
@@ -467,7 +482,7 @@ reviewer's instructions.
 | `provider` | review | `answered`, `refused` (an outage) or empty. |
 | `provider-class` | review | With `refused`: `refused` (402), `quota` (429), `provider-error` (5xx), `timeout` or `malformed`. |
 | `outcome` | post | `clean`, `findings` or `unreviewed` when a review was posted; `skipped` when nothing was. |
-| `skipped`, `review-id` | post | Whether nothing was posted, and the id of the posted review. |
+| `skipped`, `review-id` | post | Whether nothing was posted, and the id of the review that stands for this head: the one posted, or the one that was already there. |
 
 **When the provider is down.** By default an outage fails the `review` job. With
 `required: 'false'` an outage (out of credits, rate limited, a 5xx, a timeout,
@@ -484,12 +499,23 @@ review from the workflow's own token unless your rules say so. This action
 posts the review; it does not ship the check that fails while one stands. Your
 gate has to read the pull request's reviews and fail while a review that
 starts with the marker line (`<!-- seriousgeese-pr-review:v2 ...`), from the
-reviewer's login, is in the state `CHANGES_REQUESTED`.
+reviewer's login, is in the state `CHANGES_REQUESTED`. The marker counts only
+as the exact first line of the body; the action itself ignores one quoted
+anywhere else, and so should the gate.
+
+**Which reviews it dismisses.** Only its own: a review from one of the
+reviewer's logins, whose first line is the marker, in the state
+`CHANGES_REQUESTED`, recorded against a commit that is not the current head.
+A block on the current head is never dismissed by the action. It goes when a
+later head is reviewed, or when a maintainer dismisses it. One case follows
+from that: retargeting a pull request to another base without pushing leaves
+an earlier block on the same head standing beside the new review, for a
+maintainer to dismiss.
 
 ### What crosses between the jobs
 
-One document: the `result` output. It names the repository, the pull request
-and the head commit that was reviewed, and holds the reviewer's summary and
+One document: the `result` output. It names the repository, the pull request,
+and the head and base commits that were reviewed, and holds the reviewer's summary and
 findings as data. It holds no rendered text, no review event and no token.
 
 The post half does not trust its shape. Before it sends anything it checks every
@@ -497,17 +523,43 @@ field against the same bounds the review half applies and refuses unknown
 fields. It derives what can be derived: whether a finding blocks comes from its
 severity, the review event from the findings, and the review body is rendered
 there, with every piece of reviewer text escaped so it cannot mention, link or
-forge the marker. Then it reads the pull request and posts nothing if the head
-has moved, if it is a draft or closed, or if the newest review already read the
-same hunks, so running the post job twice posts once.
+forge the marker or open a block that swallows the rest of the review. Then it
+reads the pull request and posts nothing if the head or the base has moved, if
+it is a draft or closed, or if the newest review already read the same hunks,
+so running the post job twice posts once.
 
 A job output larger than about 100 KB cannot be handed to the next job safely,
 so a result that large leaves `result` empty, with a warning, and the post job
-fails. That takes dozens of long findings. To have no limit, pass the file
+fails. That takes dozens of long findings. For a larger result, pass the file
 instead: upload `steps.review.outputs.result-file` as an artifact, download it
-in the post job, and give its path as `result-file`. GitHub also withholds a job
+in the post job, and give its path as `result-file`. A file may hold up to
+4,000,000 bytes, which is more than a review with the most findings allowed
+can need; the post job refuses a larger one. GitHub also withholds a job
 output that contains a secret's value; the post job fails on that too. It never
 reads "no result" as "nothing to post".
+
+### Moving from a driver of your own
+
+If your repository ran this review from a script of its own, four things
+differ.
+
+- **`verdict` is decided before anything is posted.** It is an output of the
+  review half, so it says what the reviewer concluded, not what is on the pull
+  request. A paid answer gives `approved` even if the post job then skips (the
+  head moved) or fails. A gate must require all three: the review job
+  succeeded, the post job succeeded, and no marker review stands in
+  `CHANGES_REQUESTED`.
+- **An empty `verdict` is not a pass.** The review step always writes one of
+  the six values in the table above. A gate that used to accept an empty value
+  from an older driver must stop: empty now means the step did not finish.
+- **The built-in prompt is generic.** It keeps the output contract, the
+  blocking classes and a short list of current GitHub Actions platform facts.
+  It says nothing about your product, and nothing about review receipts or
+  other machinery of your own pipeline. Rules of that kind belong in your
+  `prompt-file`.
+- **The engine cannot be redirected.** The action runs the engine files of its
+  own revision. `REVIEW_ENGINE` and `REVIEW_BASH` in the job's environment
+  select nothing; remove them when you adopt.
 
 ### What it never does
 
@@ -520,7 +572,9 @@ reads "no result" as "nothing to post".
   fetch and read. Give the job `pull-requests: read`.
 - **Secrets arrive through `env:`.** No input is interpolated into script text.
   `git` and the file scan are not handed the provider key; only the model call
-  is. The post step is never bound the key.
+  is. No child process is handed the GitHub token: `git` gets a header scoped
+  to github.com, and the model call gets nothing. The post step is never bound
+  the key.
 - **A pull request cannot widen its own review.** Which binary file types count
   as tracked assets is read from the base commit's `.gitattributes`, and the
   generated paths come from your workflow's `generated-paths`.

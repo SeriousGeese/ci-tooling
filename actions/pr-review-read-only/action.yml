@@ -52,7 +52,8 @@ inputs:
     default: ''
   prompt-file:
     description: >-
-      Path on the runner of the reviewer's prompt, read as text. Empty uses
+      Path on the runner of the reviewer's prompt, read as text, at most
+      120,000 bytes. Empty uses
       the built-in generic prompt, which names no product. Take the file from
       a ref the pull request cannot change (the base branch), or the pull
       request writes its own reviewer's instructions.
@@ -102,7 +103,7 @@ outputs:
       treat it as untrusted data and hand it to `mode: post` only.
     value: ${{ steps.review.outputs.result }}
   result-file:
-    description: 'Path on the review job''s runner of a file holding the same document, at any size.'
+    description: 'Path on the review job''s runner of a file holding the same document. The post half reads a file of at most 4,000,000 bytes.'
     value: ${{ steps.review.outputs.result_file }}
   verdict:
     description: >-
@@ -130,7 +131,7 @@ outputs:
     description: '`true` when the post half posted nothing, `false` when it posted a review.'
     value: ${{ steps.post.outputs.skipped }}
   review-id:
-    description: 'The id of the review the post half posted, or empty.'
+    description: 'The id of the review that stands for the reviewed head: the one the post half posted, or the one already there. Empty when there is none.'
     value: ${{ steps.post.outputs.review_id }}
 runs:
   using: composite

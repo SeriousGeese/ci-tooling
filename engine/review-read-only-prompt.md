@@ -23,6 +23,17 @@ secret, a key or a token. A path taken from outside the program needs a
 traversal check before it is joined or read. CI owns tests and builds; you
 report findings independently of those jobs.
 
+Current GitHub Actions platform facts, verified on 2026-10-06: concurrency
+`queue: max` is supported with `cancel-in-progress: false`; it retains up to 100
+waiting runs. Job `environment: {name: ..., deployment: false}` retains environment
+secrets and branch protection while skipping deployment-object creation. The
+`runner` context is available in steps but not in job-level `env`. Do not report
+these supported options as invalid based on older training data. Other syntax,
+permissions, provenance and concurrency defects still require normal review.
+Sources: https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+and https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments
+and https://docs.github.com/en/actions/reference/workflows-and-actions/contexts.
+
 Return exactly:
 
 ```json

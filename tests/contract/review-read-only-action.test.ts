@@ -31,11 +31,25 @@ const names = (block: string) => [...block.matchAll(/^ {2}([a-z][a-z0-9-]*):/gm)
 
 type Step = { name: string; text: string; env: Record<string, string>; run: string; id?: string; condition?: string };
 
-/** The steps of the composite, each with its `env:` map and the text it runs. */
-function steps(): Step[] {
-  const body = yml.slice(yml.search(/^ {2}steps:/m));
-  return body.split(/^ {4}- name: /m).slice(1).map((text) => {
-    const lines = text.split('\n');
+/**
+ * EVERY step of the composite, each with its `env:` map and the text it runs. A step is an item of
+ * the `steps:` sequence whatever key it starts with: one that begins `- id:` or `- uses:` is a
+ * step like one that begins `- name:`, and is counted and checked like it. Anything in the
+ * sequence that is not part of an item makes this throw, so nothing in it goes unread.
+ */
+function steps(manifest: string = yml): Step[] {
+  const at = manifest.search(/^ {2}steps:\n/m);
+  if (at === -1) throw new Error('the manifest has no steps sequence');
+  const items: string[][] = [];
+  for (const line of manifest.slice(at).split('\n').slice(1)) {
+    if (/^ {4}- \S/.test(line)) items.push([`      ${line.slice(6)}`]);
+    else if (line.trim() === '' || (/^ {6}/.test(line) && items.length > 0)) items.at(-1)?.push(line);
+    // A comment between two steps, at the depth of the items themselves, is part of neither.
+    else if (/^ {4}#/.test(line)) continue;
+    else throw new Error(`a line of the steps sequence belongs to no step: ${line}`);
+  }
+  return items.map((lines) => {
+    const text = lines.join('\n');
     const env: Record<string, string> = {};
     const envAt = lines.findIndex((l) => /^ {6}env:\s*$/.test(l));
     if (envAt > -1) {
@@ -61,7 +75,7 @@ function steps(): Step[] {
       }
     }
     return {
-      name: lines[0].trim(),
+      name: /^ {6}name: (.*)$/m.exec(text)?.[1].trim() ?? '',
       text,
       env,
       run,
@@ -85,6 +99,30 @@ describe('actions/pr-review-read-only: the manifest', () => {
     expect(all.map((s) => s.name)).toEqual(['Check the mode', 'Review', 'Post']);
     expect([review.id, post.id]).toEqual(['review', 'post']);
     for (const step of all) expect(step.text, step.name).toMatch(/^ {6}shell: bash$/m);
+  });
+
+  it('reads the whole step sequence: a step that starts with another key is still a step', () => {
+    // The checks below count the steps and read each one's script. A step they could not see
+    // would be a step nothing checks.
+    for (const extra of [
+      '    - id: quiet\n      shell: bash\n      run: echo "${{ inputs.github-token }}"\n',
+      '    - uses: actions/checkout@v4\n      with:\n        ref: ${{ github.head_ref }}\n',
+      '    - shell: bash\n      name: Late name\n      run: |\n        echo "${{ inputs.result }}"\n',
+    ]) {
+      const seen = steps(`${yml.trimEnd()}\n${extra}`);
+      expect(seen).toHaveLength(all.length + 1);
+      expect(seen.at(-1)!.text).toContain('${{');
+    }
+    expect(steps(yml.trimEnd() + '\n    - shell: bash\n      name: Late name\n      run: |\n        echo "${{ inputs.result }}"\n').at(-1))
+      .toMatchObject({ name: 'Late name', run: 'echo "${{ inputs.result }}"\n' });
+    // A line in the sequence that belongs to no step is refused, not skipped.
+    expect(() => steps(`${yml.trimEnd()}\n  post: cleanup.js\n`)).toThrow(/belongs to no step/);
+    // Every step of the real manifest has a name and a script, and uses no other action.
+    for (const step of all) {
+      expect(step.name, step.text).not.toBe('');
+      expect(step.text, step.name).toMatch(/^ {6}run: /m);
+      expect(step.text, step.name).not.toMatch(/^ {6}uses:/m);
+    }
   });
 
   it('makes the caller choose the mode: required, with no default', () => {
@@ -230,8 +268,20 @@ describe('actions/pr-review-read-only: the CI self-test', () => {
     expect(uses.map((m) => m[1])).toEqual(['review-nothing', 'review-refused']);
     // Neither is handed a secret or a token of its own.
     for (const use of uses) expect(use[0]).not.toMatch(/secrets\.|github-token|openrouter/);
-    expect(uses[0][2]).toContain('"action":"none","outcome":"skipped"');
-    expect(uses[1][2]).toContain('"event":"APPROVE"');
+    // The refused document is the passing one with ONE field added, so it can only be refused for
+    // that field: a check for unknown fields that stopped working would let it through.
+    const [control, refused] = uses.map((use) => use[2]);
+    expect(control.endsWith('"action":"none","outcome":"skipped"}')).toBe(true);
+    expect(refused).toBe(`${control.slice(0, -1)},"event":"APPROVE"}`);
+    // Both, run as the action runs them, with no network, git or token.
+    const post = (result: string) => spawnSync(process.execPath, [path.join(repoRoot, 'engine', 'review-read-only.mjs'), 'post'], { encoding: 'utf8',
+      env: { PATH: path.dirname(process.execPath), SystemRoot: process.env.SystemRoot ?? '', GITHUB_REPOSITORY: 'o/r', REVIEW_PR_NUMBER: '1',
+        REVIEW_RESULT: result.replace('${{ github.repository }}', 'o/r') } });
+    const passed = post(control);
+    expect(passed.status, passed.stderr).toBe(0);
+    const failed = post(refused);
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('::error title=PR review not posted::The review result does not have exactly the expected fields');
     expect(ci).toMatch(/^ {6}- id: review-refused\n {8}continue-on-error: true$/m);
     expect(ci).not.toMatch(/^ {6}- id: review-nothing\n {8}continue-on-error/m);
   });
@@ -323,11 +373,53 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
     expect(cells('| output | from | meaning |').sort()).toEqual([...names(outputsBlock)].sort());
   });
 
+  it('serialises the runs of one pull request, and says why', () => {
+    // The post half reads the pull request before each write, and a read and a write are still
+    // two requests: overlapping runs for one pull request must not happen.
+    const example = section.slice(section.indexOf('```yaml'), section.indexOf('```\n', section.indexOf('```yaml') + 7));
+    expect(example).toMatch(/^concurrency:\n {2}group: pr-review-\$\{\{ github\.event\.pull_request\.number \}\}\n {2}cancel-in-progress: false$/m);
+    for (const claim of [
+      'Keep the `concurrency:` group.',
+      'writes nothing more once the head or the base is no longer the one that was reviewed',
+      'finds its review already posted, posts nothing, and finishes the dismissals before it reports success',
+      'recorded against a commit that is not the current head',
+      'The marker counts only as the exact first line of the body',
+    ]) expect(flat, claim).toContain(claim);
+  });
+
+  it('has migration notes: the verdict is decided before the post, an empty one is no pass, the prompt is generic', () => {
+    const at = section.indexOf('### Moving from a driver of your own');
+    expect(at).toBeGreaterThan(-1);
+    const notes = section.slice(at, section.indexOf('\n### ', at + 1)).replace(/\s+/g, ' ');
+    for (const claim of [
+      '`verdict` is decided before anything is posted',
+      'A gate must require all three: the review job succeeded, the post job succeeded, and no marker review stands in `CHANGES_REQUESTED`',
+      'An empty `verdict` is not a pass',
+      'nothing about review receipts',
+      '`REVIEW_ENGINE` and `REVIEW_BASH` in the job\'s environment select nothing',
+    ]) expect(notes, claim).toContain(claim);
+    // What the notes say of the code is what the code does.
+    const outcome = read('engine', 'review-outcome.mjs');
+    expect(outcome).toContain("export const REQUIRED_REVIEW_VERDICTS = Object.freeze(['approved', 'changes-requested', 'skipped']);");
+    expect(driver).not.toMatch(/env\.REVIEW_ENGINE|env\.REVIEW_BASH/);
+    expect(read('engine', 'review-provider.sh')).not.toMatch(/\$\{?REVIEW_ENGINE/);
+    expect(read('engine', 'review-read-only-prompt.md')).toContain('Current GitHub Actions platform facts');
+  });
+
+  it('states the limits the code enforces: the prompt, the output and the result file', () => {
+    expect(driver).toContain('export const MAX_PROMPT_BYTES = 120_000;');
+    expect(section).toContain('Your prompt, at most 120,000 bytes.');
+    expect(driver).toContain('export const MAX_RESULT_BYTES = 4_000_000;');
+    expect(flat).toContain('A file may hold up to 4,000,000 bytes');
+    expect(flat).not.toMatch(/no limit/i);
+  });
+
   it('states the three least-privilege properties and the limits of what may be trusted', () => {
     for (const claim of [
       'It never checks out or runs the pull request\'s code.',
       'The step that calls the model needs no write token.',
       'Secrets arrive through `env:`.',
+      'No child process is handed the GitHub token',
       'the workflow file itself comes from the pull request',
       'Judge the commit, not the pull request',
       'count `refused`, `quota` and `provider-error` only',
@@ -349,5 +441,13 @@ describe('actions/pr-review-read-only: the guide a second repository would follo
       expect(section, verdict).toContain(`\`${verdict}\``);
       expect(outcome, verdict).toContain(`'${verdict}'`);
     }
+  });
+});
+
+describe('actions/pr-review-read-only: what it adds to the public surface', () => {
+  it('lists the one prompt file, not every Markdown file that could ever sit beside it', () => {
+    const surface = JSON.parse(read('public-surface.json')) as { paths: string[] };
+    expect(surface.paths).toContain('engine/review-read-only-prompt.md');
+    expect(surface.paths.filter((entry) => /^engine\/.*\.md$/.test(entry))).toEqual(['engine/review-read-only-prompt.md']);
   });
 });
