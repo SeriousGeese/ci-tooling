@@ -1,4 +1,8 @@
+import os from 'node:os';
 import { defineConfig } from 'vitest/config';
+
+// Half the cores, at most 4: parallel test runs must not exhaust a big host's memory.
+const workers = Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 
 export default defineConfig({
   test: {
@@ -8,6 +12,7 @@ export default defineConfig({
     // fine in isolation, so the ceiling is generous on purpose — it is a guard
     // against a genuinely hung child, not a target.
     testTimeout: 30_000,
+    maxWorkers: workers,
     include: ['tests/**/*.test.ts', 'tests/**/*.test.mjs'],
   },
 });
